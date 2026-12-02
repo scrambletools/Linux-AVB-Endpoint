@@ -624,6 +624,43 @@ name = "esp-cam Video Stream Out"
   and gone, offline.
 
 
+## Waking an app
+
+An input can wake an app as it starts listening, so the app need not
+start at login to show what a controller connects here (the user,
+2026-12-02, "wake plaa on connect"). Off by default.
+
+```toml
+[[endpoint.stream]]
+direction = "in"
+name = "Video"
+channels = 0
+video = true
+wake = "dbus:run.plaa"     # or "unit:<name>.service"
+```
+
+- **When:** each time the input starts listening, bound by any
+  controller and its talker advertising, so a binding kept in the file
+  to a device that is off wakes nothing until its stream comes; no more
+  than once every 10 s for an input, and with a journal line.
+- **`dbus:<name>`:** the app owning that well-known name on the session
+  bus, which the bus starts where it isn't running, is asked for its
+  "avb-connected" action (`org.freedesktop.Application.ActivateAction`,
+  no parameter) at the object path the Application spec makes from the
+  name, `/run/plaa` for `run.plaa`. An app already following the
+  bindings does nothing more; one the bus started shows what is bound.
+- **`unit:<name>.service`:** `systemctl --user start --no-block` of that
+  unit, for an app with no D-Bus activation.
+- **Checked, never run through a shell:** a value that is no bus name or
+  service name wakes nothing, and the journal says so. A wake that fails,
+  as where the app isn't installed or no session bus runs, is said once
+  until one works again.
+- **Who sets it:** `EndpointConfig::set_wake` sets or clears it on every
+  input an entity's entry lists, never its pools; an app sets single
+  inputs through `StreamConfig::wake`. The status's `features` lists
+  `wake` for a daemon that knows it: an older one reads the file without
+  it, and drops it when it writes the file back.
+
 ## plaa on the daemon
 
 On Linux, plaa is a media app like any other: it has no entity of its

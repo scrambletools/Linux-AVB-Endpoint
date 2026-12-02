@@ -6,8 +6,9 @@
 # entity of one audio output, the talker, the second with an entity of
 # one video input. A client of the second's app socket binds the video
 # input to the talker, as a controller's CONNECT_RX would, and checks
-# that the input listens, that its Listener Ready starts the talker, and
-# that the binding reads back and is kept in the configuration; then
+# that the input listens, that its Listener Ready starts the talker, that
+# listening woke the app its `wake` names, once, and that the binding
+# reads back and is kept in the configuration; then
 # unbinds it, and checks that the talker stops and no binding stays. The
 # talker sends audio, which the input's counting leaves out; unit tests
 # count video frames. No PipeWire runs.
@@ -33,7 +34,8 @@ mount -t tmpfs tmpfs /mnt
 work=/mnt
 mkdir -p "$work/stub" "$work/data/avb-endpointd/models" "$work/config/avb-endpointd" "$work/run"
 chmod 700 "$work/run"
-printf '#!/bin/sh\nexit 0\n' >"$work/stub/systemctl"
+# systemctl says what it was asked, so the input's wake shows.
+printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\nexit 0\n' "$work" >"$work/stub/systemctl"
 # No real-time threads: RealtimeKit, which avb-stream asks through
 # busctl, would raise a stream thread over the computer's own audio.
 printf '#!/bin/sh\nexit 1\n' >"$work/stub/busctl"
@@ -83,6 +85,7 @@ direction = "in"
 name = "Video"
 channels = 0
 video = true
+wake = "unit:smoke-wake.service"
 EOF
 
 "$target/examples/fake_gptpd" /run/gptpd v0 v1 &
@@ -104,6 +107,16 @@ if grep -q '^bound' "$work/config/avb-endpointd/v1.toml"; then
 fi
 if ! grep -qF "Video: listening to" "$work/v1.log"; then
     echo "FAIL: v1's log has no \"Video: listening to\""
+    failed=1
+fi
+# Listening woke the app the input names, once.
+if [ "$(grep -c -- '--user start --no-block smoke-wake.service' "$work/systemctl.log")" != 1 ]; then
+    echo "FAIL: the input's wake did not start smoke-wake.service once:"
+    cat "$work/systemctl.log"
+    failed=1
+fi
+if ! grep -qF "Video: waking unit:smoke-wake.service" "$work/v1.log"; then
+    echo "FAIL: v1's log has no \"Video: waking unit:smoke-wake.service\""
     failed=1
 fi
 if grep -qF "could not listen" "$work/v1.log"; then

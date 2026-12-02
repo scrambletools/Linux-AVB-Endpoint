@@ -1296,6 +1296,8 @@ pub struct Runtime {
     /// The cameras found on the network and what the daemon does with
     /// them: their PipeWire cameras, connections and format commands.
     cameras: cameras::Cameras,
+    /// The apps inputs wake as they start listening.
+    waker: crate::wake::Waker,
     /// Which network devices are connected to the pool, the controller's
     /// connects still to answer, and the sequence of the AEM commands
     /// the daemon gives its own entity.
@@ -1676,6 +1678,7 @@ impl Runtime {
             found: Vec::new(),
             network_devices: HashMap::new(),
             cameras: cameras::Cameras::new(pools.cameras),
+            waker: crate::wake::Waker::default(),
             connections: Connections::new(u16::from(pools.talkers), u16::from(pools.listeners)),
             connecting: HashMap::new(),
             app_waiting: Vec::new(),
@@ -3269,6 +3272,10 @@ impl Runtime {
         let status = DaemonStatus {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
+            features: crate::status::FEATURES
+                .iter()
+                .map(|&feature| feature.into())
+                .collect(),
             started: self.started,
             interface: self.interface.clone(),
             gptp: self.gptp_text.clone(),
@@ -4894,6 +4901,7 @@ impl Runtime {
                 state.listener = Some(Listening::Audio(listener));
                 state.listening_to = Some(stream);
                 state.run = analysis.map(|analysis| signal::Run::new(analysis, format));
+                self.wake_app(input);
             }
             Err(error) => log(format!("{name}: could not listen: {error}")),
         }
@@ -4928,6 +4936,7 @@ impl Runtime {
             let state = self.input_mut(input);
             state.listener = Some(Listening::Camera(feed));
             state.listening_to = Some(stream);
+            self.wake_app(input);
             return;
         }
         match VideoCount::start(&self.interface, stream.stream_id.0, destinations) {
@@ -4936,8 +4945,34 @@ impl Runtime {
                 let state = self.input_mut(input);
                 state.listener = Some(Listening::Video(counting));
                 state.listening_to = Some(stream);
+                self.wake_app(input);
             }
             Err(error) => log(format!("{name}: could not listen: {error}")),
+        }
+    }
+
+    /// Wakes the app `input` names in its `wake`, as it starts listening:
+    /// no more than once a cooldown, said in the journal, and said once
+    /// where the setting names no app.
+    fn wake_app(&mut self, input: In) {
+        let Some(text) = self.endpoints[input.0].in_config(input.1).wake.clone() else {
+            return;
+        };
+        if !self
+            .waker
+            .due((input.0, input.1), std::time::Instant::now())
+        {
+            return;
+        }
+        let name = self.in_name(input);
+        match crate::wake::Wake::parse(&text) {
+            Some(wake) => {
+                log(format!("{name}: waking {text}"));
+                self.waker.wake(wake, format!("{name}: {text}"));
+            }
+            None => log(format!(
+                "{name}: wake = \"{text}\" is neither dbus:<bus name> nor unit:<name>.service"
+            )),
         }
     }
 

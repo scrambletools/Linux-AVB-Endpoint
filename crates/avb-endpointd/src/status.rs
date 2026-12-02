@@ -21,6 +21,11 @@ pub struct DaemonStatus {
     /// an older one reads the file without it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
+    /// The settings this daemon knows that older ones don't, of
+    /// [`FEATURES`]: an app writes one only where the status lists it. None
+    /// from a daemon before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     /// When it started on the endpoints it runs, in milliseconds since the
     /// Unix epoch.
     #[serde(default)]
@@ -344,6 +349,11 @@ pub struct EndpointStatus {
     pub streams: Vec<StreamStatus>,
 }
 
+/// The settings a daemon lists in its status's `features`: `video` and
+/// `camera` on an input, `cameras` and `[[camera]]` in the file, `wake` on
+/// an input.
+pub const FEATURES: [&str; 3] = ["video", "cameras", "wake"];
+
 /// One of a device's streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -523,6 +533,7 @@ mod tests {
         let status = DaemonStatus {
             pid: 1,
             version: "0.4.1".into(),
+            features: vec!["video".into(), "wake".into()],
             started: 0,
             interface: "enp2s0".into(),
             gptp: String::new(),

@@ -322,6 +322,12 @@ pub struct StreamConfig {
     /// power of two from 4096 to 262144; 16384 when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_frames: Option<u32>,
+    /// For an input, the app to wake as it starts listening, bound by any
+    /// controller and its talker advertising: `"dbus:<name>"`, an app
+    /// owning that D-Bus name, asked for its "avb-connected" action, or
+    /// `"unit:<name>.service"`, a user unit started. None when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -347,6 +353,7 @@ impl StreamConfig {
             mappings: None,
             class: SrClass::A,
             ring_frames: None,
+            wake: None,
         }
     }
 
@@ -707,6 +714,24 @@ impl EndpointConfig {
                 stream(Direction::In, "Listen"),
             ],
         }
+    }
+
+    /// Sets the app each of its inputs the file lists wakes, `wake` as
+    /// [`StreamConfig::wake`] takes it, or none: never its pools'. Whether
+    /// the file changed.
+    pub fn set_wake(&mut self, wake: Option<&str>) -> bool {
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if stream.direction != Direction::In || stream.is_pool() || stream.is_camera_pool() {
+                continue;
+            }
+            let wanted = wake.map(str::to_owned);
+            if stream.wake != wanted {
+                stream.wake = wanted;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Gives the entity a video input, "Video", after its streams, where it
@@ -1424,6 +1449,35 @@ mod tests {
         let again: Config = toml::from_str(&text).expect("reads");
         assert_eq!(again, all, "{text}");
         assert!(text.contains("[[camera]]"), "{text}");
+    }
+
+    /// An app's switch sets what its entity's inputs wake, never an
+    /// output's; setting the same again changes nothing, and writing the
+    /// file keeps it.
+    #[test]
+    fn inputs_wake_what_the_file_names() {
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        entity.add_video_input();
+        assert!(entity.set_wake(Some("dbus:run.plaa")));
+        assert!(!entity.set_wake(Some("dbus:run.plaa")), "already so");
+        let wakes: Vec<(&str, Option<&str>)> = entity
+            .streams
+            .iter()
+            .map(|stream| (stream.name.as_str(), stream.wake.as_deref()))
+            .collect();
+        assert_eq!(
+            wakes,
+            [
+                ("Playback", None),
+                ("Listen", Some("dbus:run.plaa")),
+                ("Video", Some("dbus:run.plaa"))
+            ]
+        );
+        let text = toml::to_string(&entity).expect("writes");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        assert!(entity.set_wake(None));
+        assert!(entity.streams.iter().all(|stream| stream.wake.is_none()));
     }
 
     /// A camera listener is the default entity's own video pool stream,
