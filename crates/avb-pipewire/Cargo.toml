@@ -17,4 +17,5 @@ workspace = true
 avb-stream = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.10"
+# v0_3_34: a camera drives its node, trigger_process (PipeWire 0.3.34, 2021).
+pipewire = { version = "0.10", features = ["v0_3_34"] }

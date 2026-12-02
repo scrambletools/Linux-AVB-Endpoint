@@ -245,6 +245,17 @@ pub struct StreamConfig {
     /// and no audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
+    /// An input of compressed video, H.264 or MJPEG, rather than audio: it
+    /// has no channels and no audio, and is never a clock source. The
+    /// daemon reserves its stream and counts its frames; an app such as
+    /// plaa takes the pictures off the port itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
+    /// For a video input, a PipeWire camera apps show as a webcam's while
+    /// the input listens to MJPEG, each JPEG passed on as it came. Off by
+    /// default; none for H.264, which apps' cameras don't take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub camera: bool,
     /// For an input, the entity's clock source: its talkers follow the
     /// clock the input's stream carries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -302,6 +313,8 @@ impl StreamConfig {
         StreamConfig {
             direction,
             clock: false,
+            video: false,
+            camera: false,
             clock_source: false,
             name: String::new(),
             channels: 8,
@@ -323,6 +336,31 @@ impl StreamConfig {
             channels: 0,
             ..StreamConfig::new(direction)
         }
+    }
+
+    /// A new video input named `name`, taking H.264 or MJPEG.
+    pub fn video_input(name: impl Into<String>) -> Self {
+        StreamConfig {
+            video: true,
+            name: name.into(),
+            channels: 0,
+            ..StreamConfig::new(Direction::In)
+        }
+    }
+
+    /// Whether it carries audio: neither a media clock nor video.
+    pub fn has_audio(&self) -> bool {
+        !self.clock && !self.video
+    }
+
+    /// Whether it shows as a PipeWire camera while it listens.
+    pub fn is_camera(&self) -> bool {
+        self.video && self.camera && self.direction == Direction::In
+    }
+
+    /// Whether it takes PipeWire: a virtual audio device's, or a camera's.
+    pub fn needs_pipewire(&self) -> bool {
+        self.is_virtual() || self.is_camera()
     }
 
     /// The stream format a controller last chose.
@@ -391,25 +429,25 @@ impl StreamConfig {
     }
 
     /// Whether its audio is its own virtual device; never a media
-    /// clock's.
+    /// clock's or video's.
     pub fn is_virtual(&self) -> bool {
-        !self.clock && self.audio.as_deref().is_none_or(|audio| audio == VIRTUAL)
+        self.has_audio() && self.audio.as_deref().is_none_or(|audio| audio == VIRTUAL)
     }
 
     /// Whether an app takes or gives its audio through its ring; never a
-    /// media clock's.
+    /// media clock's or video's.
     pub fn is_ring(&self) -> bool {
-        !self.clock && self.audio.as_deref() == Some(RING)
+        self.has_audio() && self.audio.as_deref() == Some(RING)
     }
 
     /// Whether an output sends a tone of its own on each channel.
     pub fn has_tones(&self) -> bool {
-        !self.clock && self.audio.as_deref() == Some(TONES)
+        self.has_audio() && self.audio.as_deref() == Some(TONES)
     }
 
     /// Whether an input's audio is checked against the tones it carries.
     pub fn is_analyzed(&self) -> bool {
-        !self.clock && self.audio.as_deref() == Some(ANALYZE)
+        self.has_audio() && self.audio.as_deref() == Some(ANALYZE)
     }
 
     /// Where an output's audio comes from, but for a virtual device.
@@ -631,6 +669,21 @@ impl EndpointConfig {
                 stream(Direction::In, "Listen"),
             ],
         }
+    }
+
+    /// Gives the entity a video input, "Video", after its streams, where it
+    /// has none: whether it added one. Its other streams keep their
+    /// places, so controllers' bindings to them carry over; the entity's
+    /// model changes, so they read it again.
+    pub fn add_video_input(&mut self) -> bool {
+        let has = self
+            .streams
+            .iter()
+            .any(|stream| stream.video && stream.direction == Direction::In);
+        if !has {
+            self.streams.push(StreamConfig::video_input("Video"));
+        }
+        !has
     }
 }
 
@@ -1246,6 +1299,25 @@ mod tests {
             assert_eq!(streams[1].sink(), Sink::Discard);
         }
         assert!(!streams[1].has_tones() && !streams[0].is_analyzed());
+    }
+
+    /// A video input is neither audio nor a device, ring or tones, and
+    /// writing the file keeps it as it was read.
+    #[test]
+    fn a_video_input_is_its_own() {
+        let device = entry(
+            "[[endpoint]]\nkind = \"device\"\nname = \"Test\"\n\
+             [[endpoint.stream]]\ndirection = \"in\"\nname = \"Video\"\nchannels = 0\nvideo = true\n",
+        );
+        let streams = device.stream_configs();
+        assert_eq!(streams[0], StreamConfig::video_input("Video"));
+        let video = &streams[0];
+        assert!(!video.has_audio() && !video.is_virtual() && !video.is_ring());
+        assert!(!video.has_tones() && !video.is_analyzed());
+        let text = toml::to_string(&device).expect("writes");
+        assert!(text.contains("video = true"), "{text}");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again.streams, device.streams);
     }
 
     /// triib's entities come over for the interface triib listed them

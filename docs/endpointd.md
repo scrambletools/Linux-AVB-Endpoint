@@ -509,6 +509,73 @@ ring_frames = 16384   # a power of two, 4096 to 262144; 16384 if left out
 - **Later on the same socket:** vendor-defined CONTROLs and Scramble
   OUI vendor-unique AECP for an app's entity.
 
+## Video inputs
+
+A controller connects a camera, such as Scramble's ESP camera, to this
+computer as it connects any talker: to a video input on one of the
+daemon's entities (the user, 2026-12-02, "Video listener + autostart").
+It is off by default.
+
+```toml
+[[endpoint.stream]]
+direction = "in"
+name = "Video"
+channels = 0
+video = true
+camera = true    # also a PipeWire camera, for MJPEG; off when left out
+```
+
+- **Adding one:** an app turns it on for the default entity with
+  `EndpointConfig::add_video_input` inside `config::edit`, which adds
+  "Video" where the entity has no video input. The running daemon reads
+  the file again and re-advertises the entity: its model ID changes, so
+  controllers read it again; its entity ID and other streams stay.
+- **Its place:** each way's video streams come after the rest, the
+  default entity's pools included, so an input controllers bound by
+  index never moves. Apps find it by its formats or the status's
+  `video`, not by index, as the pools' sizes differ between files.
+- **Formats:** H.264, then progressive MJPEG 4:2:0 and 4:2:2 at 640x480,
+  800x640, 800x800, 800x1280, 1280x720, 1280x960 and 1920x1080. A video
+  stream suits a listener only in the very format its talker sends, so
+  a controller sets the input to the talker's format before binding.
+- **What it isn't:** it has no channels, no audio port, clusters or
+  maps, no virtual device and no ring; it is never a clock source and
+  never sets the audio unit's rate. The entity says VIDEO_SINK for it.
+  Only inputs take video; an output marked `video` carries audio.
+- **Binding:** any controller's CONNECT_RX binds it, kept in the file as
+  any binding is. While it is bound and its talker advertises, the
+  daemon declares Listener Ready on the port, and withdraws it on
+  unbind. The port's one declaration for a stream counts our inputs on
+  it and the programs sharing the participant that listen to it, so an
+  app listening to the same stream and the input never withdraw each
+  other's.
+- **Pictures:** the daemon counts the stream's frames for the AEM
+  counters (frames received, sequence mismatches, locked and unlocked),
+  the 30 s journal line and the status. An app takes the pictures off
+  the port itself with avb-stream's `cvf::receive`, holding its own
+  declaration through the shared participant: plaa shows the stream the
+  video input is bound to.
+- **A camera** (the user, 2026-12-02, "MJPEG only"): with `camera = true`
+  as well, off by default, the input shows as a PipeWire Video/Source of
+  the camera role while it listens to MJPEG, for apps that show a
+  webcam's pictures. The daemon puts each picture back together and
+  passes the JPEG on as it came, when it is due, with no decoding: one
+  fixed format, MJPEG at the stream's size, at a nominal 30 pictures a
+  second, as MJPEG over AVB names no rate.
+  - What shows it, by the apps' source: GNOME Snapshot, and Chrome and
+    Firefox once their PipeWire camera setting is on (WebRtcPipeWireCamera,
+    `media.webrtc.camera.allow-pipewire`); both read V4L2 cameras alone
+    by default. OBS takes raw pictures alone, and no app takes H.264.
+  - An H.264 stream has no camera; the input counts its frames, and the
+    journal says why. So does an input where PipeWire doesn't run.
+  - Its node is `avb-<entity ID>-camera-<input>`, of the lowest session
+    priority, so it never becomes the default camera, and it goes when
+    the input stops listening.
+- **Versions:** an avb-endpointd before the one that brought video reads
+  a stream's `video` as nothing, and makes it an audio input with a
+  virtual device. The status's `version`, new with video, tells an app
+  the daemon knows it; a status without one is older.
+
 ## plaa on the daemon
 
 On Linux, plaa is a media app like any other: it has no entity of its

@@ -16,6 +16,11 @@ use crate::devices::{DeviceState, RemoteStream, Way};
 #[non_exhaustive]
 pub struct DaemonStatus {
     pub pid: u32,
+    /// The daemon's version, as "0.4.1"; none from a daemon before 0.4.1.
+    /// An app writing a setting only newer daemons know checks it first:
+    /// an older one reads the file without it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
     /// When it started on the endpoints it runs, in milliseconds since the
     /// Unix epoch.
     #[serde(default)]
@@ -288,10 +293,14 @@ pub struct StreamStatus {
     /// A media clock stream rather than audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
+    /// A video input rather than audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
     pub name: String,
     pub channels: u16,
     /// Where its audio comes from or goes, as the configuration says it:
-    /// "virtual" for its own virtual audio device.
+    /// "virtual" for its own virtual audio device, "none" for a media
+    /// clock or video stream.
     pub audio: String,
     /// What it is doing: streaming, waiting, listening, bound or unbound.
     pub state: String,
@@ -305,6 +314,7 @@ impl Default for StreamStatus {
         StreamStatus {
             direction: Direction::Out,
             clock: false,
+            video: false,
             name: String::new(),
             channels: 0,
             audio: String::new(),
@@ -453,6 +463,7 @@ mod tests {
         let grandmaster = atdecc::ClockIdentity(0xe8f6_0aff_fee0_9220);
         let status = DaemonStatus {
             pid: 1,
+            version: "0.4.1".into(),
             started: 0,
             interface: "enp2s0".into(),
             gptp: String::new(),
@@ -491,6 +502,7 @@ mod tests {
                 streams: vec![StreamStatus {
                     direction: Direction::Out,
                     clock: false,
+                    video: false,
                     name: "Out 1".into(),
                     channels: 8,
                     audio: "virtual".into(),

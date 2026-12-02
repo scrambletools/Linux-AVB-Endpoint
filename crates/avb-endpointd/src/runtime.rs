@@ -32,10 +32,10 @@ use avb_stream::audio::{Blocks, SharedBuffer, Sink, Source};
 use avb_stream::formats;
 use avb_stream::{
     GroupConfig, GroupListener, GroupStream, GroupTalker, ListenerConfig, ListenerGroup,
-    MediaClock, RecoveredClock, TalkerGroup, TalkerStats,
+    ListenerStats, MediaClock, RecoveredClock, TalkerGroup, TalkerStats,
 };
 
-use avb_pipewire::{DeviceSpec, VirtualAudio, VirtualDevice};
+use avb_pipewire::{CameraSpec, DeviceSpec, VirtualAudio, VirtualDevice};
 
 use crate::config::{
     Config, Direction, EndpointConfig, LiteChoice, MOST_STREAMS, SrClass, StreamConfig,
@@ -58,6 +58,7 @@ use crate::status::{
     Blocked, ClockStatus, DaemonStatus, EndpointStatus, Setup, SharerStatus, StreamStatus,
     status_path,
 };
+use crate::video::{self, CameraFeed, VideoCount};
 use crate::watch::{self, Watch};
 use crate::{DEVICE_MODELS, entity_id};
 
@@ -433,11 +434,46 @@ impl LiteTalker {
     }
 }
 
+/// What takes an input's stream while it listens.
+enum Listening {
+    /// An audio or media clock stream, on the endpoint's listening thread.
+    Audio(GroupListener),
+    /// A video stream's frames, counted on a thread of its own.
+    Video(VideoCount),
+    /// A video stream's MJPEG pictures, shown on a PipeWire camera.
+    Camera(CameraFeed),
+}
+
+impl Listening {
+    fn stats(&self) -> ListenerStats {
+        match self {
+            Listening::Audio(listener) => listener.stats(),
+            Listening::Video(counting) => counting.stats(),
+            Listening::Camera(feed) => feed.stats(),
+        }
+    }
+
+    /// The loudest sample since last asked; video has none.
+    fn take_peak(&self) -> f32 {
+        match self {
+            Listening::Audio(listener) => listener.take_peak(),
+            Listening::Video(_) | Listening::Camera(_) => 0.0,
+        }
+    }
+
+    fn take_peaks(&self) -> [f32; 2] {
+        match self {
+            Listening::Audio(listener) => listener.take_peaks(),
+            Listening::Video(_) | Listening::Camera(_) => [0.0; 2],
+        }
+    }
+}
+
 /// What runs for one of an endpoint's stream inputs.
 #[derive(Default)]
 struct InputState {
-    /// Its stream in the endpoint's listening group, while it listens.
-    listener: Option<GroupListener>,
+    /// What takes its stream, while it listens.
+    listener: Option<Listening>,
     /// The virtual audio device apps record it from, where it has one.
     device: Option<VirtualDevice>,
     /// For a pool listener, the network device it fills while the daemon
@@ -497,6 +533,12 @@ struct Endpoint {
 fn node_name(entity: u64, input: bool, index: usize) -> String {
     let way = if input { "in" } else { "out" };
     format!("avb-{entity:016x}-{way}-{}", index + 1)
+}
+
+/// A camera's PipeWire node name: its entity's ID and its input, counted
+/// from 1.
+fn camera_name(entity: u64, index: usize) -> String {
+    format!("avb-{entity:016x}-camera-{}", index + 1)
 }
 
 /// A device's entity model, one for its model's and its streams' every
@@ -614,6 +656,16 @@ impl Endpoint {
         pools: (u8, u8),
     ) -> Self {
         let mut streams = config.stream_configs();
+        // Video goes only to inputs: no talker here sends it yet.
+        for stream in &mut streams {
+            if stream.video && stream.direction == Direction::Out {
+                log(format!(
+                    "{}: {} is an output, and only inputs take video; it carries audio",
+                    config.name, stream.name
+                ));
+                stream.video = false;
+            }
+        }
         let configured = streams.len();
         // The default entity carries the pools after its own streams: a
         // talker for each destination an app plays into at once, and a
@@ -626,13 +678,18 @@ impl Endpoint {
                 (1..=usize::from(pools.1)).map(|number| StreamConfig::pool(Direction::In, number)),
             );
         }
+        // Each direction's streams in the file's order, video after the
+        // rest, the pools included: a video input added to the default
+        // entity moves no stream that controllers may have bound by index.
         let place_of = |direction| {
-            streams
+            let mut places = streams
                 .iter()
                 .enumerate()
                 .filter(|(_, stream)| stream.direction == direction)
                 .map(|(place, _)| place)
-                .collect::<Vec<usize>>()
+                .collect::<Vec<usize>>();
+            places.sort_by_key(|&place| streams[place].video);
+            places
         };
         let (out_streams, in_streams) = (place_of(Direction::Out), place_of(Direction::In));
         // Stream k of a direction: its name, and the format chosen last,
@@ -643,7 +700,11 @@ impl Endpoint {
             // Numbered among the streams of its way and kind.
             let number = streams[..place]
                 .iter()
-                .filter(|other| other.direction == direction && other.clock == stream.clock)
+                .filter(|other| {
+                    other.direction == direction
+                        && other.clock == stream.clock
+                        && other.video == stream.video
+                })
                 .count()
                 + 1;
             let name = if !stream.name.is_empty() {
@@ -652,6 +713,8 @@ impl Endpoint {
                 let way = if output { "Out" } else { "In" };
                 if stream.clock {
                     format!("Media Clock {way} {number}")
+                } else if stream.video {
+                    format!("Video {way} {number}")
                 } else {
                     format!("{way} {number}")
                 }
@@ -661,6 +724,19 @@ impl Endpoint {
                     name,
                     formats: vec![MEDIA_CLOCK],
                     current_format: MEDIA_CLOCK,
+                    channels: 0,
+                };
+            }
+            if stream.video {
+                let formats = video::formats();
+                let current_format = stream
+                    .stream_format()
+                    .filter(|wanted| formats.contains(wanted))
+                    .unwrap_or(formats[0]);
+                return StreamModel {
+                    name,
+                    formats,
+                    current_format,
                     channels: 0,
                 };
             }
@@ -716,10 +792,10 @@ impl Endpoint {
             .map(|place| model(Direction::In, *place))
             .collect();
         // The audio streams share the audio unit's rate: the first one's.
-        let first = outputs
-            .iter()
-            .chain(&inputs)
-            .find(|stream| !stream.current_format.is_clock());
+        let first = outputs.iter().chain(&inputs).find(|stream| {
+            let format = stream.current_format;
+            !format.is_clock() && !format.is_video()
+        });
         let mut sampling_rates: Vec<u32> = first
             .map(|stream| {
                 stream
@@ -736,8 +812,11 @@ impl Endpoint {
             .and_then(|stream| stream.current_format.sample_rate())
             .unwrap_or(48_000);
         // Its inputs are clock sources after the internal clock, media
-        // clock and audio alike, the one kept as the source chosen.
-        let clock_source_inputs: Vec<u16> = (0..in_streams.len() as u16).collect();
+        // clock and audio alike, the one kept as the source chosen; video
+        // carries no media clock.
+        let clock_source_inputs: Vec<u16> = (0..in_streams.len() as u16)
+            .filter(|&at| !streams[in_streams[usize::from(at)]].video)
+            .collect();
         let clock_source = clock_source_inputs
             .iter()
             .position(|&at| streams[in_streams[usize::from(at)]].clock_source)
@@ -752,7 +831,10 @@ impl Endpoint {
         let mut inputs = inputs;
         for stream in outputs.iter_mut().chain(inputs.iter_mut()) {
             let current = stream.current_format;
-            if current.is_clock() || current.sample_rate() == Some(current_sampling_rate) {
+            if current.is_clock()
+                || current.is_video()
+                || current.sample_rate() == Some(current_sampling_rate)
+            {
                 continue;
             }
             // Its own channels, or where they take more than a frame at
@@ -1025,6 +1107,8 @@ impl Endpoint {
         model(self) == model(earlier)
             && (
                 this.clock,
+                this.video,
+                this.camera,
                 this.channels,
                 &this.audio,
                 this.first_channel,
@@ -1032,6 +1116,8 @@ impl Endpoint {
                 this.ring_frames,
             ) == (
                 that.clock,
+                that.video,
+                that.camera,
                 that.channels,
                 &that.audio,
                 that.first_channel,
@@ -1438,7 +1524,7 @@ impl Runtime {
         let mut endpoints = endpoints;
         let wanted = endpoints
             .iter()
-            .any(|endpoint| endpoint.streams.iter().any(StreamConfig::is_virtual));
+            .any(|endpoint| endpoint.streams.iter().any(StreamConfig::needs_pipewire));
         let audio = if wanted {
             match VirtualAudio::start() {
                 Ok(audio) => Some(audio),
@@ -1786,7 +1872,7 @@ impl Runtime {
         if self.audio.is_none()
             && started
                 .iter()
-                .any(|endpoint| endpoint.streams.iter().any(StreamConfig::is_virtual))
+                .any(|endpoint| endpoint.streams.iter().any(StreamConfig::needs_pipewire))
         {
             match VirtualAudio::start() {
                 Ok(audio) => self.audio = Some(audio),
@@ -3113,6 +3199,7 @@ impl Runtime {
             .collect();
         let status = DaemonStatus {
             pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
             started: self.started,
             interface: self.interface.clone(),
             gptp: self.gptp_text.clone(),
@@ -3227,7 +3314,7 @@ impl Runtime {
             let audio = |place: Option<&usize>| {
                 place
                     .and_then(|&place| endpoint.streams.get(place))
-                    .is_some_and(|stream| !stream.clock)
+                    .is_some_and(StreamConfig::has_audio)
             };
             let outputs = endpoint
                 .outputs
@@ -4621,6 +4708,10 @@ impl Runtime {
         // What it took before stops first, as for a talker.
         self.input_mut(input).listener = None;
         self.end_run(input);
+        if self.endpoints[input.0].in_config(input.1).video {
+            self.start_video(input, stream, &destinations);
+            return;
+        }
         let endpoint = &self.endpoints[input.0];
         let Some(model) = endpoint.entity.model().inputs.get(usize::from(input.1)) else {
             return;
@@ -4727,11 +4818,91 @@ impl Runtime {
             Ok(listener) => {
                 log(format!("{name}: listening to {}", stream.stream_id));
                 let state = self.input_mut(input);
-                state.listener = Some(listener);
+                state.listener = Some(Listening::Audio(listener));
                 state.listening_to = Some(stream);
                 state.run = analysis.map(|analysis| signal::Run::new(analysis, format));
             }
             Err(error) => log(format!("{name}: could not listen: {error}")),
+        }
+    }
+
+    /// Starts taking a video input's `stream`, sent to any of
+    /// `destinations`: its reservation is the input's, as an audio
+    /// input's is, and an app takes its pictures off the port. A camera
+    /// input of an MJPEG stream shows them on its PipeWire camera too;
+    /// any other only counts its frames.
+    fn start_video(
+        &mut self,
+        input: In,
+        stream: atdecc::entity::ProbedStream,
+        destinations: &[MacAddress],
+    ) {
+        let name = self.in_name(input);
+        if self.endpoints[input.0].in_config(input.1).is_camera()
+            && let Some(feed) = self.start_camera(input, stream, destinations)
+        {
+            log(format!(
+                "{name}: listening to {}, as a camera",
+                stream.stream_id
+            ));
+            let state = self.input_mut(input);
+            state.listener = Some(Listening::Camera(feed));
+            state.listening_to = Some(stream);
+            return;
+        }
+        match VideoCount::start(&self.interface, stream.stream_id.0, destinations) {
+            Ok(counting) => {
+                log(format!("{name}: listening to {}", stream.stream_id));
+                let state = self.input_mut(input);
+                state.listener = Some(Listening::Video(counting));
+                state.listening_to = Some(stream);
+            }
+            Err(error) => log(format!("{name}: could not listen: {error}")),
+        }
+    }
+
+    /// A camera input's PipeWire camera, showing its MJPEG `stream`
+    /// taken at the first of `destinations`; none, said why, where its
+    /// format is no MJPEG or PipeWire doesn't run.
+    fn start_camera(
+        &self,
+        input: In,
+        stream: atdecc::entity::ProbedStream,
+        destinations: &[MacAddress],
+    ) -> Option<CameraFeed> {
+        let name = self.in_name(input);
+        let model = self.endpoints[input.0].entity.model();
+        let format = model.inputs.get(usize::from(input.1))?.current_format;
+        let Some((width, height)) = video::mjpeg_size(format) else {
+            log(format!(
+                "{name}: {:#018x} is no MJPEG of a size, which a camera takes; counting its frames",
+                format.0
+            ));
+            return None;
+        };
+        let Some(audio) = &self.audio else {
+            log(format!(
+                "{name}: no camera, as PipeWire doesn't run; counting its frames"
+            ));
+            return None;
+        };
+        let spec = CameraSpec {
+            name: camera_name(model.entity_id.0, usize::from(input.1)),
+            description: name.clone(),
+            width,
+            height,
+            frame_rate: video::CAMERA_RATE,
+        };
+        let destination = *destinations.first()?;
+        let started = audio.add_camera(spec).and_then(|camera| {
+            CameraFeed::start(&self.interface, stream.stream_id.0, destination, camera)
+        });
+        match started {
+            Ok(feed) => Some(feed),
+            Err(error) => {
+                log(format!("{name}: no camera: {error}; counting its frames"));
+                None
+            }
         }
     }
 
@@ -5032,6 +5203,16 @@ impl Runtime {
                     continue;
                 };
                 let stats = listener.stats();
+                if let Listening::Video(_) | Listening::Camera(_) = listener {
+                    log(format!(
+                        "{}: received {} frames, {} out of sequence, {}",
+                        endpoint.stream_name(true, at as u16),
+                        stats.frames_received,
+                        stats.sequence_mismatches,
+                        if stats.locked { "locked" } else { "unlocked" },
+                    ));
+                    continue;
+                }
                 // The stream's clock, as recovered: a media clock's always
                 // said, an audio stream's once it is.
                 let clock = match (input.recovered.fit(), endpoint.in_config(at as u16).clock) {
@@ -6502,12 +6683,18 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             StreamStatus {
                 direction: stream.direction,
                 clock: stream.clock,
+                video: stream.video,
                 name: name.unwrap_or_default(),
                 channels: stream.channels,
-                audio: stream
-                    .audio
-                    .clone()
-                    .unwrap_or_else(|| crate::config::VIRTUAL.into()),
+                // A media clock or video stream has no audio to say.
+                audio: if stream.has_audio() {
+                    stream
+                        .audio
+                        .clone()
+                        .unwrap_or_else(|| crate::config::VIRTUAL.into())
+                } else {
+                    "none".into()
+                },
                 state: state.into(),
                 blocked,
             }
@@ -7084,6 +7271,50 @@ mod tests {
         assert_eq!(plain.entity.model().clock_source, 0);
         assert_eq!(plain.followed(), None);
         assert_eq!(plain.clock_source_name(), "the internal clock");
+    }
+    /// A video input added to the default entity comes after its pools,
+    /// so no input bound by index moves: it offers compressed video, has
+    /// no audio, no device and no port, is no clock source, and leaves
+    /// the audio unit's rate to the audio streams.
+    #[test]
+    fn a_video_input_comes_after_the_pools() {
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(config.add_video_input());
+        assert!(!config.add_video_input(), "one is enough");
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (4, 2));
+        let model = device.entity.model();
+        let names: Vec<&str> = model
+            .inputs
+            .iter()
+            .map(|stream| stream.name.as_str())
+            .collect();
+        assert_eq!(names, ["Listen", "Source 1", "Source 2", "Video"]);
+        let video = &model.inputs[3];
+        assert_eq!(video.formats, video::formats());
+        assert_eq!(video.current_format, video::formats()[0]);
+        assert_eq!(video.channels, 0);
+        assert!(device.in_config(3).video && !device.in_config(3).is_virtual());
+        assert_eq!(model.clock_source_inputs, [0, 1, 2]);
+        assert_eq!(model.current_sampling_rate, 48_000);
+
+        // A format a controller chose is kept, where the input offers it.
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        let mjpeg = video::formats()[4];
+        config.streams.push(StreamConfig {
+            format: Some(format!("{:#018x}", mjpeg.0)),
+            ..StreamConfig::video_input("Camera")
+        });
+        let device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (0, 0));
+        assert_eq!(device.entity.model().inputs[1].current_format, mjpeg);
+
+        // An output can't take video, and carries audio instead.
+        let device = endpoint(vec![StreamConfig {
+            video: true,
+            ..StreamConfig::new(Direction::Out)
+        }]);
+        assert!(!device.out_config(0).video);
+        assert!(!device.entity.model().outputs[0].current_format.is_video());
     }
 
     /// A stream added to an entity leaves the others running as before,

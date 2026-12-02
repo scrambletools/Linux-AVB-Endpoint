@@ -1,0 +1,129 @@
+#!/bin/sh
+# Smoke test, no root needed: a video input's reservation end to end. In
+# a user and network namespace, two daemons on the two ends of a veth
+# pair, both showing only pinned devices, so neither's controller runs,
+# and a stand-in for gptpd giving both one gPTP time: the first with an
+# entity of one audio output, the talker, the second with an entity of
+# one video input. A client of the second's app socket binds the video
+# input to the talker, as a controller's CONNECT_RX would, and checks
+# that the input listens, that its Listener Ready starts the talker, and
+# that the binding reads back and is kept in the configuration; then
+# unbinds it, and checks that the talker stops and no binding stays. The
+# talker sends audio, which the input's counting leaves out; unit tests
+# count video frames. No PipeWire runs.
+#
+#   scripts/smoke/video.sh [target folder]
+#
+# Needs unshare and ip. Build first, with
+# `cargo build -p avb-endpointd --features daemon --bin avb-endpointd
+# --examples`.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+
+if [ "${1:-}" != "--inside" ]; then
+    target=$(cd "${1:-$root/target/debug}" && pwd)
+    unshare -rnm sh "$0" --inside "$target"
+    exit $?
+fi
+
+target=$2
+bin=$target/avb-endpointd
+mount -t tmpfs tmpfs /mnt
+work=/mnt
+mkdir -p "$work/stub" "$work/data/avb-endpointd/models" "$work/config/avb-endpointd" "$work/run"
+chmod 700 "$work/run"
+printf '#!/bin/sh\nexit 0\n' >"$work/stub/systemctl"
+# No real-time threads: RealtimeKit, which avb-stream asks through
+# busctl, would raise a stream thread over the computer's own audio.
+printf '#!/bin/sh\nexit 1\n' >"$work/stub/busctl"
+chmod +x "$work/stub/systemctl" "$work/stub/busctl"
+cp "$root"/packaging/linux/models/* "$work/data/avb-endpointd/models/"
+mount -t sysfs sysfs /sys
+# The stand-in's records, over the host's gptpd folder, here only.
+mount -t tmpfs tmpfs /run/gptpd
+ip link add v0 type veth peer name v1
+ip link set v0 up && ip link set v1 up
+export XDG_CONFIG_HOME=$work/config XDG_RUNTIME_DIR=$work/run XDG_DATA_HOME=$work/data
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+export PATH=$work/stub:$PATH
+
+# Entity IDs as the daemon makes them: the address with ff and the
+# instance between its halves.
+entity() {
+    awk -F: -v instance="$2" '{ printf "0x%s%s%sff%02x%s%s%s\n", $1, $2, $3, instance, $4, $5, $6 }' \
+        "/sys/class/net/$1/address"
+}
+camera=$(entity v0 1)
+
+cat >"$work/config/avb-endpointd/v0.toml" <<EOF
+destinations = "pinned"
+
+[[endpoint]]
+instance = 1
+model = "avb-endpointd"
+name = "Camera"
+
+[[endpoint.stream]]
+direction = "out"
+name = "Out"
+channels = 2
+audio = "silence"
+EOF
+cat >"$work/config/avb-endpointd/v1.toml" <<EOF
+destinations = "pinned"
+
+[[endpoint]]
+instance = 1
+model = "avb-endpointd"
+name = "Viewer"
+
+[[endpoint.stream]]
+direction = "in"
+name = "Video"
+channels = 0
+video = true
+EOF
+
+"$target/examples/fake_gptpd" /run/gptpd v0 v1 &
+gptpd=$!
+"$bin" --interface v0 >"$work/v0.log" 2>&1 &
+first=$!
+"$bin" --interface v1 >"$work/v1.log" 2>&1 &
+second=$!
+
+"$target/examples/video_bind" "$work/run/avb-endpointd" "$camera" "$work/config/avb-endpointd" \
+    >"$work/check.log" 2>&1
+failed=$?
+# Unbound, no binding stays in the configuration.
+sleep 1
+if grep -q '^bound' "$work/config/avb-endpointd/v1.toml"; then
+    echo "FAIL: v1's configuration still has a binding:"
+    grep '^bound' "$work/config/avb-endpointd/v1.toml"
+    failed=1
+fi
+if ! grep -qF "Video: listening to" "$work/v1.log"; then
+    echo "FAIL: v1's log has no \"Video: listening to\""
+    failed=1
+fi
+if grep -qF "could not listen" "$work/v1.log"; then
+    echo "FAIL: v1 could not listen:"
+    grep -F "could not listen" "$work/v1.log"
+    failed=1
+fi
+
+kill "$first" "$second"
+wait "$first"
+wait "$second"
+kill "$gptpd"
+cat "$work/check.log"
+if [ "$failed" -ne 0 ]; then
+    for log in v0 v1; do
+        echo "== $log"
+        cat "$work/$log.log"
+    done
+    exit 1
+fi
+echo "== v1's log"
+grep -E 'Video' "$work/v1.log"
+echo "ok: a video input bound, reserved its stream so the talker streamed, and unbound"

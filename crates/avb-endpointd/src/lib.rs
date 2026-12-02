@@ -47,6 +47,8 @@ pub mod sharing;
 #[cfg(feature = "daemon")]
 pub mod signal;
 #[cfg(feature = "daemon")]
+mod video;
+#[cfg(feature = "daemon")]
 mod watch;
 
 /// The entity models of the daemon's entities, under Scramble Tools' MA-S
