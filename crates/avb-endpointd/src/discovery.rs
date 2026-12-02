@@ -11,7 +11,23 @@ use atdecc::descriptor::DescriptorType;
 use atdecc::{EntityId, Instant};
 use avb_net::MacAddress;
 
+use atdecc::stream_format::StreamFormat;
+
 use crate::devices::{FoundStream, RemoteStream};
+
+/// A video talker output on another device that sends MJPEG, as the
+/// controller read it: a camera apps may show here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundCamera {
+    pub stream: RemoteStream,
+    /// The device's name and the stream's.
+    pub name: String,
+    /// Each MJPEG format it offers, with its picture size, in the order it
+    /// lists them.
+    pub formats: Vec<(StreamFormat, (u32, u32))>,
+    /// Its current format, MJPEG or not.
+    pub current: StreamFormat,
+}
 
 /// The instance octet of the daemon's controller.
 pub const CONTROLLER_INSTANCE: u8 = 0xfb;
@@ -101,6 +117,23 @@ impl Discovery {
     /// Unbinds a listener's stream input (DISCONNECT_RX).
     pub fn disconnect(&mut self, now: Instant, listener: (EntityId, u16)) -> CommandId {
         self.controller.disconnect(now, listener)
+    }
+
+    /// Sets a talker output's format (SET_STREAM_FORMAT), which a talker
+    /// refuses while its stream runs.
+    pub fn set_output_format(
+        &mut self,
+        now: Instant,
+        talker: (EntityId, u16),
+        format: StreamFormat,
+    ) -> CommandId {
+        self.controller.set_stream_format(
+            now,
+            talker.0,
+            DescriptorType::STREAM_OUTPUT,
+            talker.1,
+            format,
+        )
     }
 
     /// The commands that finished since the last call, and how.
@@ -215,6 +248,58 @@ impl Discovery {
     }
 }
 
+impl Discovery {
+    /// The video talker outputs of the entities read so far that offer
+    /// MJPEG of a size, other than those advertised from this computer:
+    /// a talker offering H.264 alone is no camera here.
+    pub fn cameras(&self) -> Vec<FoundCamera> {
+        let mut cameras = Vec::new();
+        for entity in self.controller.entities() {
+            if entity.mac == self.mac {
+                continue;
+            }
+            let id = entity.entity_id();
+            let Some(model) = self.controller.model(id) else {
+                continue;
+            };
+            let device = model
+                .entity_name()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("0x{:016x}", id.0));
+            for descriptor in model.streams(false) {
+                let formats: Vec<(StreamFormat, (u32, u32))> = descriptor
+                    .formats()
+                    .filter_map(|format| Some((format, crate::video::mjpeg_size(format)?)))
+                    .collect();
+                if formats.is_empty() {
+                    continue;
+                }
+                let index = descriptor.index;
+                let current = model
+                    .stream_info(DescriptorType::STREAM_OUTPUT, index)
+                    .map(|info| info.stream_format)
+                    .unwrap_or(descriptor.current_format);
+                // Its own name, else its localized description, as many
+                // devices name their streams only there.
+                let stream_name = Some(descriptor.object_name)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| model.localized(descriptor.localized_description));
+                let name = match stream_name {
+                    Some(stream_name) => format!("{device} {stream_name}"),
+                    None => device.clone(),
+                };
+                cameras.push(FoundCamera {
+                    stream: RemoteStream::source(id, index),
+                    name,
+                    formats,
+                    current,
+                });
+            }
+        }
+        cameras
+    }
+}
+
 /// Whether a listener bound to `bound_to` is someone else's: bound to any
 /// talker output but the daemon's pool talkers, `pool`. That includes
 /// this computer's other talkers, plaa's, triib's and the default
@@ -226,7 +311,7 @@ fn is_busy(bound_to: Option<(EntityId, u16)>, pool: &[(EntityId, u16)]) -> bool 
 /// Whether a stream of another computer's daemon is one of its default
 /// entity's pool streams, by the names the daemon gives them.
 fn is_pool(name: &str) -> bool {
-    ["Destination ", "Source "].iter().any(|prefix| {
+    ["Destination ", "Source ", "Camera "].iter().any(|prefix| {
         name.strip_prefix(prefix)
             .is_some_and(|number| number.parse::<u16>().is_ok())
     })

@@ -67,9 +67,10 @@ pub struct CameraSpec {
     pub name: String,
     /// What apps and the desktop show.
     pub description: String,
-    /// The pictures' size in pixels, as the stream's format gives it.
-    pub width: u32,
-    pub height: u32,
+    /// The picture sizes it offers, in pixels, each one fixed MJPEG format,
+    /// the one apps should take first first. The app takes one, which
+    /// [`VirtualCamera::chosen`] says.
+    pub sizes: Vec<(u32, u32)>,
     /// The pictures a second apps are told of. The pictures come as they
     /// come, whatever it says; MJPEG over AVB names no rate.
     pub frame_rate: u32,
@@ -85,10 +86,24 @@ pub fn picture_room(width: u32, height: u32) -> u32 {
         .saturating_add(64 * 1024)
 }
 
-/// A virtual camera, there while it lives.
-pub struct VirtualCamera {
-    picture: Arc<Mutex<Option<Vec<u8>>>>,
+/// What a camera and PipeWire's thread share: the picture to show next,
+/// whether an app shows it, and the size that app took.
+#[derive(Debug, Default)]
+struct CameraShared {
+    picture: Mutex<Option<Vec<u8>>>,
+    /// Kept by PipeWire's thread as apps' links come and go.
     in_use: Arc<AtomicBool>,
+    chosen: Mutex<Option<(u32, u32)>>,
+}
+
+/// A virtual camera, there while any clone of it lives.
+#[derive(Clone)]
+pub struct VirtualCamera {
+    inner: Arc<CameraInner>,
+}
+
+struct CameraInner {
+    shared: Arc<CameraShared>,
     room: usize,
     remove: imp::Remover,
 }
@@ -97,17 +112,39 @@ impl VirtualCamera {
     /// Shows `jpeg` next, in place of a picture not taken yet; whether it
     /// fits the camera's buffers, as a larger one is left out.
     pub fn show(&self, jpeg: Vec<u8>) -> bool {
-        if jpeg.len() > self.room {
+        let inner = &self.inner;
+        if jpeg.len() > inner.room {
             return false;
         }
-        *self.picture.lock().unwrap_or_else(PoisonError::into_inner) = Some(jpeg);
-        self.remove.wake();
+        *inner
+            .shared
+            .picture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(jpeg);
+        inner.remove.wake();
         true
     }
 
     /// Whether an app shows it: whether a link starts at its node.
     pub fn in_use(&self) -> bool {
-        self.in_use.load(Ordering::Relaxed)
+        self.inner.shared.in_use.load(Ordering::Relaxed)
+    }
+
+    /// The picture size the app showing it took, once PipeWire settled
+    /// its format; none before, or after the app let it go.
+    pub fn chosen(&self) -> Option<(u32, u32)> {
+        *self
+            .inner
+            .shared
+            .chosen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the apps showing it that it shows nothing, and why: its node
+    /// goes into PipeWire's error state, where it stays until removed.
+    pub fn fail(&self, reason: &str) {
+        self.inner.remove.fail(reason);
     }
 }
 
@@ -168,18 +205,28 @@ impl VirtualAudio {
     }
 
     /// Adds a virtual camera, a Video/Source node of the camera role
-    /// taking MJPEG at the spec's size.
+    /// taking MJPEG at each of the spec's sizes.
     pub fn add_camera(&self, spec: CameraSpec) -> io::Result<VirtualCamera> {
-        let picture = Arc::new(Mutex::new(None));
-        let in_use = Arc::new(AtomicBool::new(false));
-        let remove = self
-            .inner
-            .add_camera(&spec, picture.clone(), in_use.clone())?;
+        if spec.sizes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a camera needs a picture size",
+            ));
+        }
+        let shared = Arc::new(CameraShared::default());
+        let remove = self.inner.add_camera(&spec, shared.clone())?;
+        let room = spec
+            .sizes
+            .iter()
+            .map(|&(width, height)| picture_room(width, height))
+            .max()
+            .unwrap_or(0);
         Ok(VirtualCamera {
-            picture,
-            in_use,
-            room: picture_room(spec.width, spec.height) as usize,
-            remove,
+            inner: Arc::new(CameraInner {
+                shared,
+                room: room as usize,
+                remove,
+            }),
         })
     }
 }
@@ -191,7 +238,7 @@ mod imp {
     use std::io;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    use std::sync::{Arc, PoisonError, mpsc};
     use std::thread::JoinHandle;
 
     use avb_stream::audio::FrameBuffer;
@@ -199,7 +246,7 @@ mod imp {
     use pw::properties::properties;
     use pw::spa;
 
-    use super::{CameraSpec, DeviceSpec};
+    use super::{CameraShared, CameraSpec, DeviceSpec};
 
     /// PipeWire's links, by ID: each one's output and input nodes.
     type Links = Rc<RefCell<HashMap<u32, (u32, u32)>>>;
@@ -231,12 +278,13 @@ mod imp {
         AddCamera {
             id: u64,
             spec: CameraSpec,
-            picture: Arc<Mutex<Option<Vec<u8>>>>,
-            in_use: Arc<AtomicBool>,
+            shared: Arc<CameraShared>,
             done: mpsc::Sender<io::Result<()>>,
         },
         /// A camera has a picture to show.
         Show(u64),
+        /// A camera shows nothing, for this reason.
+        Fail(u64, String),
         Remove(u64),
         Quit,
     }
@@ -258,6 +306,11 @@ mod imp {
         /// Tells its camera it has a picture to show.
         pub fn wake(&self) {
             let _ = self.sender.send(Command::Show(self.id));
+        }
+
+        /// Puts its camera's node in PipeWire's error state.
+        pub fn fail(&self, reason: &str) {
+            let _ = self.sender.send(Command::Fail(self.id, reason.to_owned()));
         }
     }
 
@@ -326,8 +379,7 @@ mod imp {
         pub fn add_camera(
             &self,
             spec: &CameraSpec,
-            picture: Arc<Mutex<Option<Vec<u8>>>>,
-            in_use: Arc<AtomicBool>,
+            shared: Arc<CameraShared>,
         ) -> io::Result<Remover> {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
             let (done, result) = mpsc::channel();
@@ -335,8 +387,7 @@ mod imp {
                 .send(Command::AddCamera {
                     id,
                     spec: spec.clone(),
-                    picture,
-                    in_use,
+                    shared,
                     done,
                 })
                 .map_err(|_| error("its thread ended"))?;
@@ -486,21 +537,24 @@ mod imp {
             Command::AddCamera {
                 id,
                 spec,
-                picture,
-                in_use,
+                shared,
                 done,
             } => {
-                let result =
-                    add_camera(&core, &spec, picture, in_use, links.clone()).map(|device| {
-                        usages.borrow_mut().insert(id, device.usage.clone());
-                        owned.borrow_mut().insert(id, device);
-                    });
+                let result = add_camera(&core, &spec, shared, links.clone()).map(|device| {
+                    usages.borrow_mut().insert(id, device.usage.clone());
+                    owned.borrow_mut().insert(id, device);
+                });
                 let _ = done.send(result);
             }
             Command::Show(id) => {
                 // A camera drives its own node: each picture runs it once.
                 if let Some(device) = owned.borrow().get(&id) {
                     let _ = device.stream.trigger_process();
+                }
+            }
+            Command::Fail(id, reason) => {
+                if let Some(device) = owned.borrow().get(&id) {
+                    set_error(&device.stream, &reason);
                 }
             }
             Command::Remove(id) => {
@@ -680,9 +734,9 @@ mod imp {
         })
     }
 
-    /// The format a camera takes: MJPEG at its size and rate, one fixed
+    /// A format a camera offers: MJPEG at one size and rate, one fixed
     /// format, as browsers' PipeWire cameras want.
-    fn camera_format(spec: &CameraSpec) -> Vec<u8> {
+    fn camera_format(width: u32, height: u32, frame_rate: u32) -> Vec<u8> {
         use spa::pod::{Object, Property, Value};
         use spa::utils::{Fraction, Id, Rectangle};
         let properties = vec![
@@ -696,15 +750,12 @@ mod imp {
             ),
             Property::new(
                 spa::sys::SPA_FORMAT_VIDEO_size,
-                Value::Rectangle(Rectangle {
-                    width: spec.width,
-                    height: spec.height,
-                }),
+                Value::Rectangle(Rectangle { width, height }),
             ),
             Property::new(
                 spa::sys::SPA_FORMAT_VIDEO_framerate,
                 Value::Fraction(Fraction {
-                    num: spec.frame_rate.max(1),
+                    num: frame_rate.max(1),
                     denom: 1,
                 }),
             ),
@@ -714,6 +765,37 @@ mod imp {
             id: spa::sys::SPA_PARAM_EnumFormat,
             properties,
         }))
+    }
+
+    /// The picture size of a camera's format as PipeWire settled it with
+    /// an app.
+    fn settled_size(format: &spa::pod::Pod) -> Option<(u32, u32)> {
+        use spa::pod::Value;
+        use spa::pod::deserialize::PodDeserializer;
+        let Ok((_, Value::Object(object))) =
+            PodDeserializer::deserialize_any_from(format.as_bytes())
+        else {
+            return None;
+        };
+        use spa::pod::ChoiceValue;
+        use spa::utils::{Choice, ChoiceEnum};
+        object
+            .properties
+            .iter()
+            .find(|property| property.key == spa::sys::SPA_FORMAT_VIDEO_size)
+            .and_then(|property| match &property.value {
+                Value::Rectangle(size)
+                // Settled, but still written as a choice of one, or of its
+                // default first.
+                | Value::Choice(ChoiceValue::Rectangle(Choice(
+                    _,
+                    ChoiceEnum::None(size)
+                    | ChoiceEnum::Range { default: size, .. }
+                    | ChoiceEnum::Step { default: size, .. }
+                    | ChoiceEnum::Enum { default: size, .. },
+                ))) => Some((size.width, size.height)),
+                _ => None,
+            })
     }
 
     /// The buffers a camera asks for once its format is settled: a few,
@@ -758,17 +840,30 @@ mod imp {
             .unwrap_or_default()
     }
 
+    /// Puts `stream`'s node in PipeWire's error state, with `reason`.
+    #[allow(unsafe_code)]
+    fn set_error(stream: &pw::stream::StreamRc, reason: &str) {
+        let Ok(reason) = std::ffi::CString::new(reason.replace('\0', " ")) else {
+            return;
+        };
+        // SAFETY: the stream lives through the call; the format is a
+        // literal "%s", and its one argument a string that lives through
+        // the call too.
+        unsafe {
+            pw::sys::pw_stream_set_error(stream.as_raw_ptr(), -5, c"%s".as_ptr(), reason.as_ptr());
+        }
+    }
+
     fn add_camera(
         core: &pw::core::CoreRc,
         spec: &CameraSpec,
-        picture: Arc<Mutex<Option<Vec<u8>>>>,
-        in_use: Arc<AtomicBool>,
+        shared: Arc<CameraShared>,
         links: Links,
     ) -> io::Result<Device> {
         let usage = Rc::new(Usage {
             node: Cell::new(u32::MAX),
             playback: false,
-            in_use,
+            in_use: shared.in_use.clone(),
         });
         let stream = pw::stream::StreamRc::new(
             core.clone(),
@@ -788,8 +883,14 @@ mod imp {
             },
         )
         .map_err(error)?;
-        let room = super::picture_room(spec.width, spec.height);
+        let largest = spec
+            .sizes
+            .iter()
+            .map(|&(width, height)| super::picture_room(width, height))
+            .max()
+            .unwrap_or(0);
         let watched = usage.clone();
+        let settled = shared.clone();
         let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |stream, _, _, _| {
@@ -797,16 +898,33 @@ mod imp {
                 watched.update(&links.borrow());
             })
             .param_changed(move |stream, _, id, param| {
-                if id != spa::sys::SPA_PARAM_Format || param.is_none() {
+                if id != spa::sys::SPA_PARAM_Format {
                     return;
                 }
+                let Some(format) = param else {
+                    *settled
+                        .chosen
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                    return;
+                };
+                let size = settled_size(format);
+                *settled
+                    .chosen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = size;
+                // Room for the size settled, else for the largest.
+                let room = size.map_or(largest, |(width, height)| {
+                    super::picture_room(width, height).min(largest)
+                });
                 let values = camera_buffers(room);
                 if let Some(pod) = spa::pod::Pod::from_bytes(&values) {
                     let _ = stream.update_params(&mut [pod]);
                 }
             })
             .process(move |stream, _| {
-                let Some(jpeg) = picture
+                let Some(jpeg) = shared
+                    .picture
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
@@ -834,9 +952,18 @@ mod imp {
             })
             .register()
             .map_err(error)?;
-        let values = camera_format(spec);
-        let pod = spa::pod::Pod::from_bytes(&values).ok_or_else(|| error("no format"))?;
-        let mut params = [pod];
+        let values: Vec<Vec<u8>> = spec
+            .sizes
+            .iter()
+            .map(|&(width, height)| camera_format(width, height, spec.frame_rate))
+            .collect();
+        let mut params: Vec<&spa::pod::Pod> = values
+            .iter()
+            .filter_map(|bytes| spa::pod::Pod::from_bytes(bytes))
+            .collect();
+        if params.is_empty() {
+            return Err(error("no format"));
+        }
         stream
             .connect(
                 spa::utils::Direction::Output,
@@ -851,6 +978,7 @@ mod imp {
             usage,
         })
     }
+
     #[cfg(test)]
     mod camera_tests {
         use super::*;
@@ -873,18 +1001,13 @@ mod imp {
                 .value
         }
 
-        /// A camera offers MJPEG at one fixed size and rate, the one
-        /// format browsers' PipeWire cameras take as it is.
+        /// A camera offers MJPEG at fixed sizes and rate, each a format
+        /// browsers' PipeWire cameras take as it is; the size an app
+        /// settles reads back.
         #[test]
-        fn a_camera_offers_one_fixed_mjpeg_format() {
-            let spec = CameraSpec {
-                name: "avb-camera-test".into(),
-                description: "Test camera".into(),
-                width: 1920,
-                height: 1080,
-                frame_rate: 30,
-            };
-            let format = object(&camera_format(&spec));
+        fn a_camera_offers_fixed_mjpeg_formats() {
+            let bytes = camera_format(1920, 1080, 30);
+            let format = object(&bytes);
             assert_eq!(format.type_, spa::sys::SPA_TYPE_OBJECT_Format);
             assert_eq!(format.id, spa::sys::SPA_PARAM_EnumFormat);
             assert_eq!(
@@ -903,6 +1026,32 @@ mod imp {
                 value(&format, spa::sys::SPA_FORMAT_VIDEO_framerate),
                 Value::Fraction(rate) if (rate.num, rate.denom) == (30, 1)
             ));
+        }
+
+        #[test]
+        fn the_size_an_app_settles_reads_back() {
+            let bytes = camera_format(800, 640, 30);
+            let pod = spa::pod::Pod::from_bytes(&bytes).expect("a pod");
+            assert_eq!(settled_size(pod), Some((800, 640)));
+            // As PipeWire may write it settled: a choice of one.
+            use spa::pod::{ChoiceValue, Property};
+            use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Rectangle};
+            let settled = serialize(Value::Object(Object {
+                type_: spa::sys::SPA_TYPE_OBJECT_Format,
+                id: spa::sys::SPA_PARAM_Format,
+                properties: vec![Property::new(
+                    spa::sys::SPA_FORMAT_VIDEO_size,
+                    Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::None(Rectangle {
+                            width: 320,
+                            height: 240,
+                        }),
+                    ))),
+                )],
+            }));
+            let pod = spa::pod::Pod::from_bytes(&settled).expect("a pod");
+            assert_eq!(settled_size(pod), Some((320, 240)));
         }
 
         /// The buffers it asks for hold its largest picture, in one block.
@@ -931,11 +1080,9 @@ mod imp {
 
     use std::sync::atomic::AtomicBool;
 
-    use std::sync::Mutex;
-
     use avb_stream::audio::FrameBuffer;
 
-    use super::{CameraSpec, DeviceSpec};
+    use super::{CameraShared, CameraSpec, DeviceSpec};
 
     pub struct Audio;
 
@@ -943,6 +1090,8 @@ mod imp {
 
     impl Remover {
         pub fn wake(&self) {}
+
+        pub fn fail(&self, _: &str) {}
     }
 
     impl Audio {
@@ -966,12 +1115,7 @@ mod imp {
             Ok(Remover)
         }
 
-        pub fn add_camera(
-            &self,
-            _: &CameraSpec,
-            _: Arc<Mutex<Option<Vec<u8>>>>,
-            _: Arc<AtomicBool>,
-        ) -> io::Result<Remover> {
+        pub fn add_camera(&self, _: &CameraSpec, _: Arc<CameraShared>) -> io::Result<Remover> {
             Ok(Remover)
         }
     }
@@ -1155,14 +1299,14 @@ mod tests {
             .add_camera(CameraSpec {
                 name: "avb-test-camera".into(),
                 description: "AVB test camera".into(),
-                width: 320,
-                height: 240,
+                sizes: vec![(320, 240), (640, 480)],
                 frame_rate: 30,
             })
             .expect("added");
         assert!(!camera.in_use(), "nothing reads it yet");
+        assert_eq!(camera.chosen(), None, "no app settled a size yet");
         assert!(
-            !camera.show(vec![0; picture_room(320, 240) as usize + 1]),
+            !camera.show(vec![0; picture_room(640, 480) as usize + 1]),
             "too large to show"
         );
         let mut reader = Command::new("timeout")
@@ -1178,6 +1322,7 @@ mod tests {
             .spawn()
             .expect("gst-launch-1.0");
         let mut used = false;
+        let mut settled = false;
         let until = Instant::now() + Duration::from_secs(10);
         let finished = loop {
             if let Some(status) = reader.try_wait().expect("waited") {
@@ -1188,11 +1333,13 @@ mod tests {
             }
             assert!(camera.show(jpeg.clone()));
             used |= camera.in_use();
+            settled |= camera.chosen() == Some((320, 240));
             std::thread::sleep(Duration::from_millis(33));
         };
         let status = finished.expect("the reader ended");
         assert!(status.success(), "the reader took 10 pictures: {status}");
         assert!(used, "in use while the reader's link lasted");
+        assert!(settled, "the reader settled 320x240 of the two sizes");
         let _ = std::fs::remove_file(picture);
     }
 }

@@ -25,6 +25,10 @@ use crate::devices::{DeviceState, RemoteStream, Way};
 /// How long after the last app stream goes a connection stays.
 pub const RELEASE: Duration = Duration::from_secs(30);
 
+/// How long after the last app showing it goes a camera's connection
+/// stays: shorter, as video takes far more of the network than audio.
+pub const CAMERA_RELEASE: Duration = Duration::from_secs(10);
+
 /// What to do with the controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -79,6 +83,8 @@ pub struct Connections {
     /// Pool listeners another controller bound, which no source takes
     /// until they are unbound.
     held: BTreeSet<u16>,
+    /// How long after the last app stream goes a connection stays.
+    release: Duration,
 }
 
 impl Connections {
@@ -93,7 +99,14 @@ impl Connections {
             refused: BTreeSet::new(),
             rebound: BTreeSet::new(),
             held: BTreeSet::new(),
+            release: RELEASE,
         }
+    }
+
+    /// The same, a connection staying `release` after the last app stream
+    /// goes.
+    pub fn with_release(self, release: Duration) -> Self {
+        Connections { release, ..self }
     }
 
     /// Which pool listeners another controller holds bound, as the caller
@@ -143,7 +156,9 @@ impl Connections {
                         link.unused_since = None;
                     } else {
                         let since = *link.unused_since.get_or_insert(now);
-                        if link.phase == Phase::Connected && now.saturating_sub(since) >= RELEASE {
+                        if link.phase == Phase::Connected
+                            && now.saturating_sub(since) >= self.release
+                        {
                             actions.push(Action::Disconnect {
                                 stream: device.stream,
                                 pool: link.pool,

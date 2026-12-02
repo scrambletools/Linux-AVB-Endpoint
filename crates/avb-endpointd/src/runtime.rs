@@ -59,6 +59,8 @@ use crate::status::{
     status_path,
 };
 use crate::video::{self, CameraFeed, VideoCount};
+
+mod cameras;
 use crate::watch::{self, Watch};
 use crate::{DEVICE_MODELS, entity_id};
 
@@ -530,6 +532,38 @@ struct Endpoint {
 /// `-in-<n>`, numbered from 1. It never changes, so WirePlumber puts an
 /// app's stream back on its device after the daemon or PipeWire restarts,
 /// and apps find the device by it.
+/// The pool streams the default entity carries after its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Pools {
+    /// Talkers for destinations.
+    talkers: u8,
+    /// Listeners for sources.
+    listeners: u8,
+    /// Video listeners for cameras.
+    cameras: u8,
+}
+
+impl Pools {
+    fn of(config: &Config) -> Self {
+        Pools {
+            talkers: config.talker_pool(),
+            listeners: config.listener_pool(),
+            cameras: config.camera_pool(),
+        }
+    }
+}
+
+impl From<(u8, u8)> for Pools {
+    /// Talkers and listeners, and no cameras.
+    fn from((talkers, listeners): (u8, u8)) -> Self {
+        Pools {
+            talkers,
+            listeners,
+            cameras: 0,
+        }
+    }
+}
+
 fn node_name(entity: u64, input: bool, index: usize) -> String {
     let way = if input { "in" } else { "out" };
     format!("avb-{entity:016x}-{way}-{}", index + 1)
@@ -635,11 +669,18 @@ impl Endpoint {
         mac: MacAddress,
         interface: &str,
         clock: ClockIdentity,
-        pools: (u8, u8),
+        pools: impl Into<Pools>,
     ) -> Self {
         let (identity, generic) = identity_of(&config.name, config.model.as_deref());
         Self::with_identity(
-            config, identity, generic, instance, mac, interface, clock, pools,
+            config,
+            identity,
+            generic,
+            instance,
+            mac,
+            interface,
+            clock,
+            pools.into(),
         )
     }
 
@@ -653,7 +694,7 @@ impl Endpoint {
         mac: MacAddress,
         interface: &str,
         clock: ClockIdentity,
-        pools: (u8, u8),
+        pools: Pools,
     ) -> Self {
         let mut streams = config.stream_configs();
         // Video goes only to inputs: no talker here sends it yet.
@@ -668,15 +709,19 @@ impl Endpoint {
         }
         let configured = streams.len();
         // The default entity carries the pools after its own streams: a
-        // talker for each destination an app plays into at once, and a
-        // listener for each source an app records from.
+        // talker for each destination an app plays into at once, a
+        // listener for each source an app records from, and a video
+        // listener for each camera an app shows.
         if config.is_default {
             streams.extend(
-                (1..=usize::from(pools.0)).map(|number| StreamConfig::pool(Direction::Out, number)),
+                (1..=usize::from(pools.talkers))
+                    .map(|number| StreamConfig::pool(Direction::Out, number)),
             );
             streams.extend(
-                (1..=usize::from(pools.1)).map(|number| StreamConfig::pool(Direction::In, number)),
+                (1..=usize::from(pools.listeners))
+                    .map(|number| StreamConfig::pool(Direction::In, number)),
             );
+            streams.extend((1..=usize::from(pools.cameras)).map(StreamConfig::camera_pool));
         }
         // Each direction's streams in the file's order, video after the
         // rest, the pools included: a video input added to the default
@@ -920,6 +965,16 @@ impl Endpoint {
             .iter()
             .enumerate()
             .filter(|(_, place)| self.streams[**place].is_pool())
+            .nth(usize::from(pool))
+            .map(|(at, _)| at as u16)
+    }
+
+    /// Its input index of camera listener `pool`, counted from 0.
+    fn camera_input(&self, pool: u16) -> Option<u16> {
+        self.in_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| self.streams[**place].is_camera_pool())
             .nth(usize::from(pool))
             .map(|(at, _)| at as u16)
     }
@@ -1238,6 +1293,9 @@ pub struct Runtime {
     /// shown, each with its channels.
     found: Vec<FoundStream>,
     network_devices: HashMap<RemoteStream, (u16, VirtualDevice)>,
+    /// The cameras found on the network and what the daemon does with
+    /// them: their PipeWire cameras, connections and format commands.
+    cameras: cameras::Cameras,
     /// Which network devices are connected to the pool, the controller's
     /// connects still to answer, and the sequence of the AEM commands
     /// the daemon gives its own entity.
@@ -1485,7 +1543,7 @@ impl Runtime {
             mac.0[0], mac.0[1], mac.0[2], 0xff, 0xfe, mac.0[3], mac.0[4], mac.0[5],
         ]));
         let mut used = Vec::new();
-        let pools = (config.talker_pool(), config.listener_pool());
+        let pools = Pools::of(&config);
         let endpoints: Vec<Endpoint> = config
             .endpoints
             .iter()
@@ -1617,7 +1675,8 @@ impl Runtime {
             discovery: None,
             found: Vec::new(),
             network_devices: HashMap::new(),
-            connections: Connections::new(u16::from(pools.0), u16::from(pools.1)),
+            cameras: cameras::Cameras::new(pools.cameras),
+            connections: Connections::new(u16::from(pools.talkers), u16::from(pools.listeners)),
             connecting: HashMap::new(),
             app_waiting: Vec::new(),
             app_commands: HashMap::new(),
@@ -1780,7 +1839,12 @@ impl Runtime {
                     .iter()
                     .position(|&instance| entity_id(mac, instance) == id)?;
                 let instance = instances[place];
-                (settled(&config.endpoints[place], instance) == settled(held, instance))
+                // The default entity's pools change with the file's
+                // settings, as when cameras are turned on: it takes over
+                // from itself with the new ones.
+                let pools_same = !held.is_default || Pools::of(config) == Pools::of(&self.config);
+                (settled(&config.endpoints[place], instance) == settled(held, instance)
+                    && pools_same)
                     .then_some(place)
             })
             .collect();
@@ -1798,7 +1862,7 @@ impl Runtime {
                     mac,
                     &self.interface,
                     self.own_clock,
-                    (config.talker_pool(), config.listener_pool()),
+                    Pools::of(config),
                 );
                 made.place = place;
                 made
@@ -2030,6 +2094,7 @@ impl Runtime {
                 })
             })
             .collect();
+        self.drive_cameras();
         for action in self.connections.update(since, &seen) {
             match action {
                 Action::Connect { stream, pool } => match stream.way {
@@ -2048,6 +2113,9 @@ impl Runtime {
             .map(Discovery::take_finished)
             .unwrap_or_default();
         for (command, outcome) in finished {
+            if self.camera_finished(command, outcome) {
+                continue;
+            }
             if let Some((asked, answer)) = self.app_commands.remove(&command) {
                 let settled = self.app_settled(asked, outcome);
                 answer.send(settled);
@@ -2880,6 +2948,7 @@ impl Runtime {
                 }
             });
         }
+        self.sync_cameras();
     }
 
     /// Begins the entities no other program here answered for, once the
@@ -3229,6 +3298,7 @@ impl Runtime {
                     status
                 })
                 .collect(),
+            cameras: self.camera_statuses(),
         };
         let _ = crate::store::save(&path, &status);
     }
@@ -4694,6 +4764,9 @@ impl Runtime {
                 None => "the talker is gone".to_owned(),
             };
             log(format!("{name}: {why}, not listening"));
+            if declaration.is_some() {
+                self.camera_talker_failed(input, &why);
+            }
         }
     }
 
@@ -4838,8 +4911,15 @@ impl Runtime {
         destinations: &[MacAddress],
     ) {
         let name = self.in_name(input);
-        if self.endpoints[input.0].in_config(input.1).is_camera()
-            && let Some(feed) = self.start_camera(input, stream, destinations)
+        // Its talker's camera, where the file shows it; else a camera of
+        // its own while it listens, where the input is a camera.
+        let talker = self.endpoints[input.0]
+            .entity
+            .input_binding(input.1)
+            .map(|binding| (binding.talker, binding.talker_unique_id));
+        let shown = talker.and_then(|talker| self.camera_of(talker));
+        if (shown.is_some() || self.endpoints[input.0].in_config(input.1).is_camera())
+            && let Some(feed) = self.start_camera(input, stream, destinations, shown, talker)
         {
             log(format!(
                 "{name}: listening to {}, as a camera",
@@ -4861,14 +4941,17 @@ impl Runtime {
         }
     }
 
-    /// A camera input's PipeWire camera, showing its MJPEG `stream`
-    /// taken at the first of `destinations`; none, said why, where its
+    /// A video input's MJPEG `stream`, taken at the first of
+    /// `destinations`, shown on its talker's camera, `shown`, or else on
+    /// a camera of its own while it listens; none, said why, where its
     /// format is no MJPEG or PipeWire doesn't run.
     fn start_camera(
         &self,
         input: In,
         stream: atdecc::entity::ProbedStream,
         destinations: &[MacAddress],
+        shown: Option<avb_pipewire::VirtualCamera>,
+        talker: Option<(EntityId, u16)>,
     ) -> Option<CameraFeed> {
         let name = self.in_name(input);
         let model = self.endpoints[input.0].entity.model();
@@ -4880,21 +4963,31 @@ impl Runtime {
             ));
             return None;
         };
-        let Some(audio) = &self.audio else {
-            log(format!(
-                "{name}: no camera, as PipeWire doesn't run; counting its frames"
-            ));
-            return None;
-        };
-        let spec = CameraSpec {
-            name: camera_name(model.entity_id.0, usize::from(input.1)),
-            description: name.clone(),
-            width,
-            height,
-            frame_rate: video::CAMERA_RATE,
+        let camera = match shown {
+            Some(camera) => Ok(camera),
+            None => {
+                let Some(audio) = &self.audio else {
+                    log(format!(
+                        "{name}: no camera, as PipeWire doesn't run; counting its frames"
+                    ));
+                    return None;
+                };
+                let node = match talker {
+                    Some((entity, output)) => {
+                        cameras::node_name(&RemoteStream::source(entity, output))
+                    }
+                    None => camera_name(model.entity_id.0, usize::from(input.1)),
+                };
+                audio.add_camera(CameraSpec {
+                    name: node,
+                    description: name.clone(),
+                    sizes: vec![(width, height)],
+                    frame_rate: video::CAMERA_RATE,
+                })
+            }
         };
         let destination = *destinations.first()?;
-        let started = audio.add_camera(spec).and_then(|camera| {
+        let started = camera.and_then(|camera| {
             CameraFeed::start(&self.interface, stream.stream_id.0, destination, camera)
         });
         match started {
@@ -5282,6 +5375,7 @@ impl Runtime {
         // talkers let go of them, rather than staying bound to streams
         // that end now. Its controller's disconnects go out below.
         self.disconnect_destinations();
+        self.restore_cameras_at_stop();
         if self.lite.is_some() {
             // AVB Lite's declarations go too, as no bridge withdraws them.
             for out in self.outs() {
@@ -7272,6 +7366,38 @@ mod tests {
         assert_eq!(plain.followed(), None);
         assert_eq!(plain.clock_source_name(), "the internal clock");
     }
+    /// With cameras on, the default entity keeps its camera listeners last,
+    /// video after the rest: its other inputs keep their places.
+    #[test]
+    fn camera_listeners_come_last() {
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        config.add_video_input();
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let pools = Pools {
+            talkers: 4,
+            listeners: 2,
+            cameras: 2,
+        };
+        let device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), pools);
+        let names: Vec<&str> = device
+            .entity
+            .model()
+            .inputs
+            .iter()
+            .map(|stream| stream.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Listen", "Source 1", "Source 2", "Video", "Camera 1", "Camera 2"
+            ]
+        );
+        assert_eq!(device.pool_input(1), Some(2));
+        assert_eq!(device.camera_input(0), Some(4));
+        assert_eq!(device.camera_input(2), None);
+        assert_eq!(device.entity.model().inputs[4].formats, video::formats());
+    }
+
     /// A video input added to the default entity comes after its pools,
     /// so no input bound by index moves: it offers compressed video, has
     /// no audio, no device and no port, is no clock source, and leaves
@@ -7441,7 +7567,7 @@ mod tests {
                 mac,
                 "enp2s0",
                 ClockIdentity(1),
-                (0, 0),
+                (0, 0).into(),
             )
             .entity
             .model()

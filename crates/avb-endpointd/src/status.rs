@@ -50,6 +50,65 @@ pub struct DaemonStatus {
     /// and hide toggles follow it.
     #[serde(rename = "device", default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceStatus>,
+    /// The video talker outputs on other devices that send MJPEG, each
+    /// with whether it has a camera here and how it stands; then those
+    /// pinned that are not on the network.
+    #[serde(rename = "camera", default, skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<CameraStatus>,
+}
+
+/// A video talker output on another device, as a camera here.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CameraStatus {
+    /// Its entity, as text: `0x` and sixteen hex digits.
+    pub entity_id: String,
+    /// Its STREAM_OUTPUT index.
+    pub index: u16,
+    /// The device's name and the stream's.
+    pub name: String,
+    /// It has a camera here: in "all" mode, or pinned.
+    pub shown: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Its camera's PipeWire node name, while it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The MJPEG picture sizes it offers, as "1280x960".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<String>,
+    /// Its current format, in hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    pub state: CameraState,
+    /// Why it shows nothing, where it is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// How a camera stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraState {
+    /// No app shows it, so nothing streams.
+    #[default]
+    Idle,
+    /// An app opened it, and the daemon is connecting it.
+    Connecting,
+    /// Connected to one of the default entity's camera listeners for an
+    /// app.
+    Connected,
+    /// In use, with no camera listener free.
+    NoListener,
+    /// It shows nothing, as `why` says: its talker refused, is in use in
+    /// another format, or the network has no room for it.
+    Unavailable,
+    /// Pinned, and not on the network.
+    Offline,
+    /// A state this reader does not know, from a newer daemon.
+    #[serde(other)]
+    Other,
 }
 
 /// A stream on another device: a listener input, a destination apps play
@@ -523,6 +582,15 @@ mod tests {
                 channels: 8,
                 live_channels: 2,
                 state: DeviceState::Connected,
+            }],
+            cameras: vec![CameraStatus {
+                entity_id: "0x8c1f6436c1800000".into(),
+                index: 2,
+                name: "esp-cam Video Stream Out".into(),
+                shown: true,
+                sizes: vec!["1280x960".into()],
+                state: CameraState::Connected,
+                ..CameraStatus::default()
             }],
         };
         let text = toml::to_string(&status).unwrap();

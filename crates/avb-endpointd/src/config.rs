@@ -74,6 +74,15 @@ pub struct Config {
     /// not given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_listeners: Option<u8>,
+    /// Which video talker outputs on other devices that send MJPEG get a
+    /// PipeWire camera here: only those pinned, the default, or every one.
+    #[serde(skip_serializing_if = "Shown::is_pinned")]
+    pub cameras: Shown,
+    /// How many video listeners the default entity keeps for cameras while
+    /// any is shown, 2 when not given: one for each camera apps show at
+    /// once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_listeners: Option<u8>,
     #[serde(rename = "endpoint")]
     pub endpoints: Vec<EndpointConfig>,
     /// Streams on other devices that get no device here in "all" mode.
@@ -84,6 +93,11 @@ pub struct Config {
     /// as an app first used them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pin: Vec<DeviceEntry>,
+    /// Video talker outputs on other devices that keep a camera here in
+    /// "pinned" mode: pinned by a person or an app, or remembered as an
+    /// app first showed them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub camera: Vec<DeviceEntry>,
     /// The file's top-level settings this version doesn't know, a newer
     /// version's: written back as they were, so an older daemon or app
     /// editing the file never drops them, as 0.3.4 dropped 0.3.5's
@@ -114,9 +128,12 @@ impl Default for Config {
             sources: Shown::Pinned,
             destination_talkers: None,
             source_listeners: None,
+            cameras: Shown::Pinned,
+            camera_listeners: None,
             endpoints: Vec::new(),
             hide: Vec::new(),
             pin: Vec::new(),
+            camera: Vec::new(),
             unknown: Unknown::default(),
         }
     }
@@ -144,6 +161,10 @@ impl Shown {
 
 /// The talkers or listeners a pool keeps when the file gives no number.
 pub const POOL_SIZE: u8 = 4;
+
+/// The video listeners the default entity keeps for cameras, unless the
+/// file says.
+pub const CAMERA_POOL_SIZE: u8 = 2;
 
 /// A stream on another device as the file lists it, to pin or to hide:
 /// its entity, `input` for a destination or `output` for a source, and
@@ -425,7 +446,24 @@ impl StreamConfig {
     /// daemon adds for the network devices rather than the file listing
     /// it.
     pub fn is_pool(&self) -> bool {
-        self.audio.as_deref() == Some(POOL_STREAM)
+        !self.video && self.audio.as_deref() == Some(POOL_STREAM)
+    }
+
+    /// One of the default entity's video listeners for cameras, the
+    /// `number`th counted from 1, which the daemon binds to a camera's
+    /// talker while an app shows it.
+    pub fn camera_pool(number: usize) -> Self {
+        StreamConfig {
+            name: format!("Camera {number}"),
+            audio: Some(POOL_STREAM.into()),
+            ..StreamConfig::video_input("")
+        }
+    }
+
+    /// Whether it is one of the default entity's video listeners for
+    /// cameras.
+    pub fn is_camera_pool(&self) -> bool {
+        self.video && self.audio.as_deref() == Some(POOL_STREAM)
     }
 
     /// Whether its audio is its own virtual device; never a media
@@ -853,10 +891,69 @@ impl Config {
         self.source_listeners.unwrap_or(POOL_SIZE)
     }
 
+    /// The video listeners the default entity keeps for cameras: none
+    /// while no camera may show, so the entity takes no video inputs of
+    /// its own for them.
+    pub fn camera_pool(&self) -> u8 {
+        if self.wants_cameras() {
+            self.camera_listeners.unwrap_or(CAMERA_POOL_SIZE)
+        } else {
+            0
+        }
+    }
+
+    /// Whether any video talker on another device may get a camera here.
+    pub fn wants_cameras(&self) -> bool {
+        self.cameras == Shown::All || !self.camera.is_empty()
+    }
+
+    /// Whether video talker output `stream`, found on the network and
+    /// sending MJPEG, gets a camera here: pinned, or in "all" mode.
+    pub fn shows_camera(&self, stream: &RemoteStream) -> bool {
+        self.cameras == Shown::All || self.is_camera_pinned(stream)
+    }
+
+    pub fn is_camera_pinned(&self, stream: &RemoteStream) -> bool {
+        listed(&self.camera, stream).is_some()
+    }
+
+    /// Pins camera `stream`, named `name`, by a person or an app, or
+    /// `remembered` as an app first showed it; whether the file changed.
+    pub fn pin_camera(&mut self, stream: RemoteStream, name: &str, remembered: bool) -> bool {
+        match self
+            .camera
+            .iter_mut()
+            .find(|entry| entry.stream() == Some(stream))
+        {
+            Some(entry) => {
+                let mut changed = false;
+                if entry.remembered && !remembered {
+                    entry.remembered = false;
+                    changed = true;
+                }
+                if entry.name.is_empty() && !name.is_empty() {
+                    entry.name = name.into();
+                    changed = true;
+                }
+                changed
+            }
+            None => {
+                self.camera.push(DeviceEntry {
+                    remembered,
+                    ..DeviceEntry::new(stream, name)
+                });
+                true
+            }
+        }
+    }
+
     /// Whether any stream on another device may get a device here, so
     /// the daemon looks for them: in "all" mode either way, or pinned.
     pub fn wants_devices(&self) -> bool {
-        self.destinations == Shown::All || self.sources == Shown::All || !self.pin.is_empty()
+        self.destinations == Shown::All
+            || self.sources == Shown::All
+            || !self.pin.is_empty()
+            || self.wants_cameras()
     }
 
     /// Whether `stream`, found on the network, gets a device here: pinned,
@@ -1299,6 +1396,46 @@ mod tests {
             assert_eq!(streams[1].sink(), Sink::Discard);
         }
         assert!(!streams[1].has_tones() && !streams[0].is_analyzed());
+    }
+
+    /// Cameras are off unless the file shows them: in "pinned" mode only
+    /// those pinned, and the default entity keeps camera listeners only
+    /// while any may show. Pinning keeps the name, and writing the file
+    /// keeps the settings.
+    #[test]
+    fn cameras_show_as_the_file_says() {
+        let esp_cam = RemoteStream::source(EntityId(0x8c1f_6436_c180_0000), 2);
+        let mut config = Config::default();
+        assert!(!config.wants_cameras() && !config.shows_camera(&esp_cam));
+        assert_eq!(config.camera_pool(), 0);
+        assert!(config.pin_camera(esp_cam, "esp-cam Video Stream Out", true));
+        assert!(!config.pin_camera(esp_cam, "", true), "pinned already");
+        assert!(config.shows_camera(&esp_cam) && config.wants_devices());
+        assert_eq!(config.camera_pool(), CAMERA_POOL_SIZE);
+        let other = RemoteStream::source(EntityId(0x8c1f_6436_c190_0000), 2);
+        assert!(!config.shows_camera(&other));
+
+        let mut all: Config =
+            toml::from_str("cameras = \"all\"\ncamera_listeners = 3\n").expect("parses");
+        assert!(all.shows_camera(&other) && all.wants_cameras());
+        assert_eq!(all.camera_pool(), 3);
+        all.pin_camera(esp_cam, "esp-cam Video Stream Out", true);
+        let text = toml::to_string(&all).expect("writes");
+        let again: Config = toml::from_str(&text).expect("reads");
+        assert_eq!(again, all, "{text}");
+        assert!(text.contains("[[camera]]"), "{text}");
+    }
+
+    /// A camera listener is the default entity's own video pool stream,
+    /// no audio pool stream.
+    #[test]
+    fn camera_listeners_are_video_pools() {
+        let pool = StreamConfig::camera_pool(1);
+        assert_eq!(pool.name, "Camera 1");
+        assert!(pool.is_camera_pool() && !pool.is_pool() && pool.video);
+        assert!(!pool.is_virtual() && !pool.is_camera());
+        let audio = StreamConfig::pool(Direction::In, 1);
+        assert!(audio.is_pool() && !audio.is_camera_pool());
     }
 
     /// A video input is neither audio nor a device, ring or tones, and

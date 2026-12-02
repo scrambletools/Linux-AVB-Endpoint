@@ -556,25 +556,73 @@ camera = true    # also a PipeWire camera, for MJPEG; off when left out
   declaration through the shared participant: plaa shows the stream the
   video input is bound to.
 - **A camera** (the user, 2026-12-02, "MJPEG only"): with `camera = true`
-  as well, off by default, the input shows as a PipeWire Video/Source of
-  the camera role while it listens to MJPEG, for apps that show a
-  webcam's pictures. The daemon puts each picture back together and
-  passes the JPEG on as it came, when it is due, with no decoding: one
-  fixed format, MJPEG at the stream's size, at a nominal 30 pictures a
-  second, as MJPEG over AVB names no rate.
-  - What shows it, by the apps' source: GNOME Snapshot, and Chrome and
-    Firefox once their PipeWire camera setting is on (WebRtcPipeWireCamera,
-    `media.webrtc.camera.allow-pipewire`); both read V4L2 cameras alone
-    by default. OBS takes raw pictures alone, and no app takes H.264.
-  - An H.264 stream has no camera; the input counts its frames, and the
-    journal says why. So does an input where PipeWire doesn't run.
-  - Its node is `avb-<entity ID>-camera-<input>`, of the lowest session
-    priority, so it never becomes the default camera, and it goes when
-    the input stops listening.
+  as well, off by default, the input shows its MJPEG stream on a
+  PipeWire camera while it listens: its talker's camera where the file
+  shows one (below), else one of its own. Each picture is put back
+  together and passed on as it came, when it is due, with no decoding;
+  an H.264 stream has no camera, and the input counts its frames.
+
 - **Versions:** an avb-endpointd before the one that brought video reads
   a stream's `video` as nothing, and makes it an audio input with a
   virtual device. The status's `version`, new with video, tells an app
   the daemon knows it; a status without one is older.
+
+### Cameras
+
+Every video talker on the network that offers MJPEG can be a camera
+here, listed whether or not anything streams, and connected only while
+an app shows it (the user, 2026-12-02, "Yes, as recommended"). It works
+as the sources do.
+
+```toml
+cameras = "all"         # or "pinned", the default: only those pinned
+camera_listeners = 2    # the default entity's video listeners for them
+
+[[camera]]              # a pinned camera, by a person or as first used
+entity = "0x8c1f6436c1800000"
+output = 2
+name = "esp-cam Video Stream Out"
+```
+
+- **Off by default:** "pinned" with nothing pinned shows none, and the
+  default entity then keeps no camera listeners. With any to show, it
+  keeps `camera_listeners` (2) video inputs, "Camera 1" on, after its
+  other inputs, so none bound by index moves; turning cameras on or off
+  restarts the default entity with them, as its model changes.
+- **One camera per video talker output,** a PipeWire Video/Source of the
+  camera role, `avb-cam-<entity id>-out-<output>`, described "<device>
+  <stream>", of the lowest priority, so it is never the default camera.
+  It offers each MJPEG size the talker offers, each one fixed format,
+  the talker's current first. A talker offering H.264 alone has none.
+  - What shows it, by the apps' source: GNOME Snapshot, and Chrome and
+    Firefox once their PipeWire camera setting is on (WebRtcPipeWireCamera,
+    `media.webrtc.camera.allow-pipewire`); both read V4L2 cameras alone
+    by default. OBS takes raw pictures alone.
+- **Connecting.** When an app opens a camera and settles a size, the
+  daemon takes a free camera listener and binds it to the talker at that
+  size, as its own controller, which other controllers see; the
+  listener reserves the stream, and its pictures go to the camera. A
+  talker sending another format, H.264 say, is first set to MJPEG of
+  that size (SET_STREAM_FORMAT), which a talker refuses while its stream
+  runs for another listener. Used once, a camera is pinned, remembered.
+- **Letting go:** 10 s after the last app closes it, shorter than the
+  sources' 30 s as video takes far more of the network, the daemon
+  unbinds its listener, and sets a talker it switched back to the format
+  it had, trying again while the stream winds down. A stop sets them back
+  once, which a talker still streaming refuses.
+- **Already listening:** a talker another of the daemon's video inputs
+  listens to, as a controller bound it, takes no camera listener; that
+  input shows its pictures on the camera.
+- **Failing:** a talker refusing MJPEG, a size it doesn't offer, or a
+  stream that fails, for want of bandwidth say, puts the camera in
+  PipeWire's error state, with why, which apps show as a camera they
+  can't open; the status says the same. It is made again once no app
+  shows it.
+- **Status:** `[[camera]]` entries list each camera found, whether shown
+  or pinned, its node, sizes, current format, state (idle, connecting,
+  connected, no-listener, unavailable with `why`, offline) and, pinned
+  and gone, offline.
+
 
 ## plaa on the daemon
 
