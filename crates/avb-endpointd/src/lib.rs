@@ -24,6 +24,7 @@ pub mod connections;
 pub mod devices;
 pub mod meters;
 pub mod model;
+pub mod mux;
 pub mod status;
 pub mod store;
 pub mod unit;

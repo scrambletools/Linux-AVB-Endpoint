@@ -4996,7 +4996,7 @@ impl Runtime {
         let name = self.in_name(input);
         // Written to a file, where the input says where.
         let endpoint = &self.endpoints[input.0];
-        if let Some((folder, limit)) = endpoint.in_config(input.1).dump_to() {
+        if let Some((folder, limit, raw)) = endpoint.in_config(input.1).dump_to() {
             let model = endpoint.entity.model();
             let Some(stream_model) = model.inputs.get(usize::from(input.1)) else {
                 return;
@@ -5013,6 +5013,7 @@ impl Runtime {
                     &stream_model.name,
                     name.clone(),
                     limit,
+                    raw,
                 )
             });
             match started {

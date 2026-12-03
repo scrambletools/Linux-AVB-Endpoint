@@ -19,7 +19,8 @@
 # the first's status says a listener is ready, which wakes the app the
 # output's `wake` names, sends H.264 pictures as the status says the
 # stream is reserved, unbinds, and checks the dump holds them byte for
-# byte. No PipeWire runs.
+# byte, and with ffprobe there, that its MP4 has each at its time. No
+# PipeWire runs.
 #
 #   scripts/smoke/video.sh [target folder]
 #
@@ -108,6 +109,7 @@ name = "Dump"
 channels = 0
 video = true
 dump = "$work/dump"
+dump_raw = true
 dump_limit_mb = 1
 EOF
 

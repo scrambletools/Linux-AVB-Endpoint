@@ -5,7 +5,9 @@
 //! stream is reserved; sends H.264 pictures as the status says, packed
 //! by avb-stream; unbinds; then checks that the dump holds every picture
 //! from the first key picture, byte for byte, with a line of times each,
-//! and that the output's state follows its listener.
+//! and that the output's state follows its listener; and with ffprobe
+//! there, that the dump's MP4 has them all, 320 by 240, over the time
+//! they were sent.
 //!
 //!   video_send <sockets' folder> <the first's entity ID> <dump folder>
 //!
@@ -103,9 +105,9 @@ fn picture(n: usize) -> Vec<u8> {
             .collect()
     };
     if n.is_multiple_of(10) {
-        // A parameter set ends in its stop bit, never a zero octet,
-        // which Annex B would read as padding before the next start code.
-        nal(0x67, vec![0x64, 0x00, 0x1f, 0xac, 0x80 | n as u8]);
+        // A baseline sequence parameter set of 320 by 240, which the
+        // dump's MP4 says the size of.
+        nal(0x67, vec![0x42, 0xc0, 0x1e, 0xf4, 0x0a, 0x0f, 0xc8]);
         nal(0x68, vec![0xee, 0x3c, 0x80]);
         nal(0x65, body(4000 + n));
     } else {
@@ -250,6 +252,69 @@ fn check(folder: &Path, talker: u64, dump: &Path) -> Result<(), String> {
     println!(
         "{} holds the {PICTURES} pictures byte for byte, with their times",
         file.display()
+    );
+    check_clip(&file.with_extension("mp4"))
+}
+
+/// The dump's MP4, as ffprobe reads it: H.264 of 320 by 240, each
+/// picture sent, over about the time they took. Unchecked, and said so,
+/// where ffprobe isn't installed.
+fn check_clip(clip: &Path) -> Result<(), String> {
+    if !clip.exists() {
+        return Err(format!("no {}", clip.display()));
+    }
+    let probed = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,width,height,nb_read_packets",
+        ])
+        .args(["-show_entries", "format=duration"])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(clip)
+        .output();
+    let probed = match probed {
+        Ok(probed) => probed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            println!("ffprobe isn't installed: {} unchecked", clip.display());
+            return Ok(());
+        }
+        Err(error) => return Err(format!("ffprobe: {error}")),
+    };
+    let said = String::from_utf8_lossy(&probed.stdout).into_owned();
+    let value = |key: &str| {
+        said.lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let duration: f64 = value("duration").parse().unwrap_or(0.0);
+    let wanted = [
+        ("codec_name", "h264".to_owned()),
+        ("width", "320".to_owned()),
+        ("height", "240".to_owned()),
+        ("nb_read_packets", PICTURES.to_string()),
+    ];
+    for (key, expected) in wanted {
+        if value(key) != expected {
+            return Err(format!(
+                "ffprobe reads {} as {key}={}, not {expected}:\n{said}{}",
+                clip.display(),
+                value(key),
+                String::from_utf8_lossy(&probed.stderr)
+            ));
+        }
+    }
+    // Sent over about 24 thirtieths of a second, and some for the frames.
+    if !(0.6..3.0).contains(&duration) {
+        return Err(format!(
+            "{} lasts {duration} s, not the time its pictures took",
+            clip.display()
+        ));
+    }
+    println!(
+        "{}: H.264 320x240, {PICTURES} pictures over {duration:.2} s, as ffprobe reads it",
+        clip.display()
     );
     Ok(())
 }

@@ -566,16 +566,36 @@ camera = true    # also a PipeWire camera, for MJPEG; off when left out
   takes to a new file in that folder each time it starts listening,
   made as the first key picture comes and named after the input and the
   time in UTC, as `Video-20261203T081500Z`. The pictures' codec, not the
-  input's format, decides the file: H.264 goes to an Annex B `.h264`
-  from that key picture, MJPEG to a `.mjpeg` of each JPEG after the last;
-  both play with FFmpeg as they are (`ffplay -f mjpeg` for MJPEG).
-  Beside each, a `.csv` has a line per picture: its number, when it
+  input's format, decides the file: a clip with each picture at the
+  time it shows (the user, 2026-12-03, "Yes, go ahead"), so a player
+  shows it at the pace it was sent. H.264 goes in an `.mp4` from that key
+  picture, MJPEG in an `.mkv`.
+  - **The times:** each picture's presentation time on this computer's
+    clock, as its stream's timestamps say, or where gPTP gives none, the
+    moment it came; counted from the first picture's.
+  - **Cut short:** both are written in pieces of about a second that
+    stand alone, a fragmented MP4 (its header first, then a fragment
+    each second or key picture) and Matroska clusters each written
+    whole, so a file cut short by a crash plays up to its last whole
+    piece. A clip finished as the input stops listening, or as its files
+    reach their limit, says its length, and an `.mkv` where each cluster
+    is, for seeking.
+  - **The muxers are the daemon's own,** in `avb_endpointd::mux`: the
+    crates' MP4 writers put the header last, so a file cut short doesn't
+    play, and FFmpeg would be a library on every computer that dumps.
+  - **As they came,** with `dump_raw = true` as well, off by default:
+    H.264 as an Annex B `.h264`, MJPEG as a `.mjpeg` of each JPEG after
+    the last, as the smoke test compares byte for byte. The example
+    `dump_mux` puts such a file in a clip, from the `.csv` beside it.
+
+  Beside each clip, a `.csv` has a line per picture: its number, when it
   came (UTC, ns), how long before it was due (ms; negative where late),
   its size, whether it is a key picture, and the frames received, lost
-  and pictures dropped so far. A file takes `dump_limit_mb` (512) at
-  most, pictures past it left out; anyone may read the files, as a root
-  daemon writes them. The status's stream has `dump` with the file,
-  pictures and bytes so far. A dump takes the place of a camera.
+  and pictures dropped so far. A dump's files take `dump_limit_mb` (512)
+  at most together, pictures past it left out; anyone may read the
+  files, as a root daemon writes them. The status's stream has `dump`
+  with the clip, pictures and bytes so far. A dump takes the place of a
+  camera.
   - **A dump listener on another computer,** as one is run for testing a
     talker (the esp dev host, 2026-12-03, as root through systemd-run
     with its own `--config`): it is a whole daemon, so two things come

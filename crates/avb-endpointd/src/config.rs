@@ -344,15 +344,20 @@ pub struct StreamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_frames: Option<u8>,
     /// For a video input, a folder the pictures it takes are written to
-    /// as they come: a file of them each time it starts listening, H.264
-    /// as an Annex B `.h264` from its first key picture, MJPEG as the
-    /// JPEGs one after another in a `.mjpeg`, and a `.csv` beside it of
-    /// when each came. Off when left out.
+    /// as they come: a clip of them each time it starts listening, each
+    /// picture at the time it shows, H.264 in an `.mp4` from its first
+    /// key picture, MJPEG in an `.mkv`; and a `.csv` beside it of when
+    /// each came. Off when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dump: Option<String>,
-    /// For a video input with a `dump`, the most each file of pictures
-    /// takes, in megabytes; pictures past it are left out. 512 when left
-    /// out.
+    /// For a video input with a `dump`, the pictures as they came as well,
+    /// beside the clip: H.264 as an Annex B `.h264`, MJPEG as the JPEGs
+    /// one after another in a `.mjpeg`. Off when left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dump_raw: bool,
+    /// For a video input with a `dump`, the most each dump's files of
+    /// pictures take together, in megabytes; pictures past it are left
+    /// out. 512 when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dump_limit_mb: Option<u32>,
 }
@@ -384,6 +389,7 @@ impl StreamConfig {
             formats: Vec::new(),
             interval_frames: None,
             dump: None,
+            dump_raw: false,
             dump_limit_mb: None,
         }
     }
@@ -446,15 +452,16 @@ impl StreamConfig {
         u16::from(self.interval_frames.unwrap_or(1).clamp(1, 4))
     }
 
-    /// Where a video input writes its pictures, and the most each file
-    /// takes in bytes; none where it writes none.
-    pub fn dump_to(&self) -> Option<(PathBuf, u64)> {
+    /// Where a video input writes its pictures, the most a dump's files
+    /// take in bytes, and whether the pictures as they came are written
+    /// too; none where it writes none.
+    pub fn dump_to(&self) -> Option<(PathBuf, u64, bool)> {
         if !self.video || self.direction != Direction::In {
             return None;
         }
         let folder = self.dump.as_deref().filter(|folder| !folder.is_empty())?;
         let limit = u64::from(self.dump_limit_mb.unwrap_or(512)) * 1_000_000;
-        Some((folder.into(), limit))
+        Some((folder.into(), limit, self.dump_raw))
     }
 
     /// Whether it shows as a PipeWire camera while it listens.

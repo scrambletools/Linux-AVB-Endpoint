@@ -352,8 +352,8 @@ pub struct EndpointStatus {
 /// The settings a daemon lists in its status's `features`: `video` and
 /// `camera` on an input, `cameras` and `[[camera]]` in the file, `wake` on
 /// an input, `video` with `formats` and `interval_frames` and `wake` on an
-/// output (`video-output`), and `dump` with `dump_limit_mb` on a video
-/// input.
+/// output (`video-output`), and `dump` with `dump_limit_mb` and `dump_raw`
+/// on a video input.
 pub const FEATURES: [&str; 5] = ["video", "cameras", "wake", "video-output", "dump"];
 
 /// One of a device's streams.
