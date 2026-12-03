@@ -1,17 +1,25 @@
-//! Video inputs: the compressed video formats they offer, and how the
-//! daemon takes their streams. The daemon reserves a bound video input's
-//! stream and counts its frames, for controllers' counters and the
-//! status. An app such as plaa takes the pictures off the port itself,
-//! as avb-stream's `cvf::receive` does; where the input is a camera and
-//! its stream MJPEG, the daemon also passes each JPEG to a PipeWire
-//! camera, at the time it is due.
+//! Video streams: the compressed video formats they offer, and how the
+//! daemon takes them.
+//!
+//! The daemon reserves a bound video input's stream and counts its
+//! frames, for controllers' counters and the status. An app such as plaa
+//! takes the pictures off the port itself, as avb-stream's `cvf::receive`
+//! does. Where the input is a camera and its stream MJPEG, the daemon
+//! also passes each JPEG to a PipeWire camera, at the time it is due;
+//! where it has a `dump`, the daemon writes the pictures to a file.
+//!
+//! A video output's stream the daemon advertises, in class B, and an app
+//! such as plaa sends its pictures, as the status says it is reserved.
 
-use std::io;
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atdecc::MacAddress;
 use atdecc::stream_format::StreamFormat;
@@ -20,6 +28,51 @@ use avb_pipewire::VirtualCamera;
 use avb_stream::ListenerStats;
 use avb_stream::cvf::receive::Receiving;
 use avb_stream::cvf::{self, Codec, Coded, Counts as PictureCounts};
+
+use crate::status::DumpStatus;
+
+/// A video output's max transit time when no controller set one: class
+/// B's, as its pictures take class B's way. Its app presents each picture
+/// this long after its capture.
+pub const OUTPUT_TRANSIT: u32 = 50_000_000;
+
+/// The most octets of AVTP in a video output's frame, the whole payload
+/// of an Ethernet frame: its reservation's frame size.
+pub const OUTPUT_FRAME_SIZE: u16 = 1500;
+
+/// The pictures waiting to be written at most; a later one is skipped.
+const DUMP_QUEUE: usize = 64;
+
+/// A dump's times are flushed to their file every this many pictures.
+const TIMES_FLUSH: u64 = 30;
+
+/// Whether a listener here reads `format`: H.264, or progressive MJPEG of
+/// a size, a multiple of eight up to 2040 as its format says it.
+pub fn readable(format: StreamFormat) -> bool {
+    cvf::video_format(format).is_some_and(|video| match video.codec {
+        Codec::H264 => true,
+        Codec::Mjpeg => video.progressive && video.size.is_some(),
+    })
+}
+
+/// A video output's formats from those its file lists, each once in
+/// their order, and those refused, which a listener here wouldn't read;
+/// H.264 alone where none is offered.
+pub fn output_formats(listed: &[StreamFormat]) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
+    let mut offered = Vec::new();
+    let mut refused = Vec::new();
+    for &format in listed {
+        if !readable(format) {
+            refused.push(format);
+        } else if !offered.contains(&format) {
+            offered.push(format);
+        }
+    }
+    if offered.is_empty() {
+        offered.push(cvf::h264_format());
+    }
+    (offered, refused)
+}
 
 /// The pictures a second a camera tells apps of: MJPEG over AVB names no
 /// rate, and the pictures come as they come.
@@ -323,6 +376,360 @@ impl Drop for CameraFeed {
     }
 }
 
+/// What a dump's thread says of its file.
+#[derive(Debug, Default)]
+struct Written {
+    pictures: AtomicU64,
+    bytes: AtomicU64,
+    full: AtomicBool,
+}
+
+/// What a dump's thread keeps as it writes: the pictures to one file,
+/// and a line of when each came to the other.
+struct Dumping<D: Write, T: Write> {
+    data: D,
+    times: T,
+    /// The most octets of pictures the file takes.
+    limit: u64,
+    written: Arc<Written>,
+    counts: Arc<PictureCounts>,
+    /// Whether a key picture came, which the file starts with.
+    keyed: bool,
+}
+
+/// The first line of a dump's times.
+const TIMES_HEADER: &str = "picture,arrival_utc_ns,due_in_ms,bytes,key,frames,lost,dropped";
+
+impl<D: Write, T: Write> Dumping<D, T> {
+    fn new(
+        mut times: T,
+        data: D,
+        limit: u64,
+        counts: Arc<PictureCounts>,
+        written: Arc<Written>,
+    ) -> io::Result<Self> {
+        writeln!(times, "{TIMES_HEADER}")?;
+        Ok(Self {
+            data,
+            times,
+            limit,
+            written,
+            counts,
+            keyed: false,
+        })
+    }
+
+    /// Writes `picture`, which came at `now`, `arrival` on the wall
+    /// clock: none before the first key picture, nor past the limit.
+    /// Whether it reached the limit just now.
+    fn picture(&mut self, picture: &Coded, now: Instant, arrival: SystemTime) -> io::Result<bool> {
+        if !self.keyed && !picture.key {
+            return Ok(false);
+        }
+        self.keyed = true;
+        if self.written.full.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let size = picture.data.len() as u64;
+        let bytes = self.written.bytes.load(Ordering::Relaxed);
+        if bytes + size > self.limit {
+            self.written.full.store(true, Ordering::Relaxed);
+            self.times.flush()?;
+            return Ok(true);
+        }
+        self.data.write_all(&picture.data)?;
+        self.written.bytes.fetch_add(size, Ordering::Relaxed);
+        let number = self.written.pictures.fetch_add(1, Ordering::Relaxed) + 1;
+        // Before it's due is ahead, positive; after, late, negative.
+        let due_in = picture.at.map_or_else(String::new, |at| {
+            let ms = if at >= now {
+                at.duration_since(now).as_secs_f64() * 1000.0
+            } else {
+                -(now.duration_since(at).as_secs_f64() * 1000.0)
+            };
+            format!("{ms:.3}")
+        });
+        let arrival = arrival
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let [frames, lost, _, dropped, _, _] = self.counts.read();
+        writeln!(
+            self.times,
+            "{number},{arrival},{due_in},{size},{},{frames},{lost},{dropped}",
+            u8::from(picture.key)
+        )?;
+        if number.is_multiple_of(TIMES_FLUSH) {
+            self.times.flush()?;
+        }
+        Ok(false)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.data.flush()?;
+        self.times.flush()
+    }
+}
+
+/// A video input's stream written to a file, its pictures put back
+/// together as avb-stream does for a player, and written as they come:
+/// H.264 as an Annex B stream from its first key picture, MJPEG as each
+/// JPEG after the last, each playable with FFmpeg as it is. Beside it, a
+/// `.csv` of when each picture came. The files are made as the first key
+/// picture comes, by its codec, as the talker may send another format
+/// than the input's. Dropping it stops both threads and closes the files.
+pub struct VideoDump {
+    receiving: Option<Receiving>,
+    counts: Arc<PictureCounts>,
+    lock: Arc<Lock>,
+    written: Arc<Written>,
+    file: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    writing: Option<JoinHandle<()>>,
+}
+
+impl VideoDump {
+    /// Takes the frames of `stream_id`, sent to `destination` on
+    /// `interface`, and writes them to new files in `folder`, made if it
+    /// isn't there, named after the input, `name`, and the time; up to
+    /// `limit` octets of pictures. Anyone may read the files. Its journal
+    /// lines start with `said`.
+    pub fn start(
+        interface: &str,
+        stream_id: u64,
+        destination: MacAddress,
+        folder: &Path,
+        name: &str,
+        said: String,
+        limit: u64,
+    ) -> io::Result<Self> {
+        std::fs::create_dir_all(folder)?;
+        let (sink, pictures) = sync_channel::<Coded>(DUMP_QUEUE);
+        let counts = Arc::new(PictureCounts::default());
+        let receiving = Receiving::start(interface, stream_id, destination, sink, counts.clone())?;
+        let written = Arc::new(Written::default());
+        let file = Arc::new(std::sync::Mutex::new(None));
+        let lock = Arc::new(Lock::default());
+        let (counted, locking, writes, named) =
+            (counts.clone(), lock.clone(), written.clone(), file.clone());
+        let (folder, name) = (folder.to_path_buf(), name.to_owned());
+        let writing = std::thread::Builder::new()
+            .name("avb-dump".into())
+            .spawn(move || {
+                let mut watch = LockWatch::default();
+                let mut dumping: Option<Dumping<File, BufWriter<File>>> = None;
+                loop {
+                    match pictures.recv_timeout(WAIT) {
+                        Ok(picture) => {
+                            let full = writes.full.load(Ordering::Relaxed);
+                            if dumping.is_none() && picture.key && !full {
+                                let made = dump_files(&folder, &name, picture.codec, SystemTime::now())
+                                    .and_then(|(path, data, times)| {
+                                        let made = Dumping::new(
+                                            BufWriter::new(times),
+                                            data,
+                                            limit,
+                                            counted.clone(),
+                                            writes.clone(),
+                                        )?;
+                                        Ok((path, made))
+                                    });
+                                match made {
+                                    Ok((path, made)) => {
+                                        println!("{said}: writing {}", path.display());
+                                        *named.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+                                        dumping = Some(made);
+                                    }
+                                    Err(error) => {
+                                        println!("{said}: can't write to {}: {error}", folder.display());
+                                        writes.full.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            if let Some(dumping) = dumping.as_mut() {
+                                match dumping.picture(&picture, Instant::now(), SystemTime::now()) {
+                                    Ok(true) => println!(
+                                        "{said}: the file reached its limit, {limit} bytes; later pictures are left out"
+                                    ),
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        println!("{said}: can't write: {error}; later pictures are left out");
+                                        writes.full.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        // The receiving stopped.
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    let frames = counted.frames.load(Ordering::Relaxed);
+                    watch.watch(Instant::now(), frames, &locking);
+                }
+                if let Some(Err(error)) = dumping.as_mut().map(Dumping::finish) {
+                    println!("{said}: can't write: {error}");
+                }
+            })?;
+        Ok(Self {
+            receiving: Some(receiving),
+            counts,
+            lock,
+            written,
+            file,
+            writing: Some(writing),
+        })
+    }
+
+    /// The file it writes the pictures to, once the first key picture
+    /// came.
+    pub fn file(&self) -> Option<PathBuf> {
+        self.file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The file, as the status says it: none named until it is made.
+    pub fn status(&self) -> DumpStatus {
+        DumpStatus {
+            file: self
+                .file()
+                .map(|file| file.display().to_string())
+                .unwrap_or_default(),
+            pictures: self.written.pictures.load(Ordering::Relaxed),
+            bytes: self.written.bytes.load(Ordering::Relaxed),
+            full: self.written.full.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The stream's counters as a listener's, as a camera's are.
+    pub fn stats(&self) -> ListenerStats {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        ListenerStats {
+            frames_received: read(&self.counts.frames),
+            sequence_mismatches: read(&self.counts.lost),
+            late: read(&self.counts.late),
+            media_locked: read(&self.lock.locked_times),
+            media_unlocked: read(&self.lock.unlocked_times),
+            locked: self.lock.locked.load(Ordering::Relaxed),
+            ..ListenerStats::default()
+        }
+    }
+}
+
+impl Drop for VideoDump {
+    fn drop(&mut self) {
+        // The receiving stops first, which ends the pictures, and the
+        // writing with them, which closes the files.
+        self.receiving.take();
+        if let Some(thread) = self.writing.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A dump's two new files in `folder`, made if it isn't there, named
+/// after the input, `name`, and `time` in UTC: the pictures' file, with
+/// its codec's extension, and the times', `.csv`. Anyone may read them.
+fn dump_files(
+    folder: &Path,
+    name: &str,
+    codec: Codec,
+    time: SystemTime,
+) -> io::Result<(PathBuf, File, File)> {
+    std::fs::create_dir_all(folder)?;
+    let extension = match codec {
+        Codec::H264 => "h264",
+        Codec::Mjpeg => "mjpeg",
+    };
+    let base = dump_base(name, time);
+    let open = |path: &Path| {
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(path)
+    };
+    // Two starts in one second take a number after the second.
+    for attempt in 1..=99u32 {
+        let stem = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let file = folder.join(format!("{stem}.{extension}"));
+        let data = match open(&file) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let times = match open(&folder.join(format!("{stem}.csv"))) {
+            Ok(times) => times,
+            Err(error) => {
+                let _ = std::fs::remove_file(&file);
+                return Err(error);
+            }
+        };
+        return Ok((file, data, times));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{base}: 99 files of that name already"),
+    ))
+}
+
+/// A dump's file name, without its extension: the input's name, its
+/// letters, digits, dashes and underscores, others as underscores, then
+/// the time in UTC, as "Video-20261203T081500Z".
+fn dump_base(name: &str, time: SystemTime) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if name.is_empty() {
+        "video".into()
+    } else {
+        name
+    };
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let of_day = seconds % 86_400;
+    format!(
+        "{name}-{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60
+    )
+}
+
+/// The year, month and day of the `days`th day since 1970-01-01, in the
+/// proleptic Gregorian calendar.
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    // Counted from 0000-03-01, in eras of 400 years.
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let of_era = days % 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +846,111 @@ mod tests {
             ),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn an_output_offers_what_a_listener_here_reads() {
+        let h264 = cvf::h264_format();
+        let mjpeg = cvf::mjpeg_format(0, 1280, 720);
+        let interlaced = StreamFormat(mjpeg.0 & !0x0000_0080_0000_0000);
+        let sizeless = cvf::mjpeg_format(1, 0, 0);
+        let audio = StreamFormat(0x0205_0220_0080_6000);
+        assert!(readable(h264) && readable(mjpeg));
+        assert!(!readable(interlaced) && !readable(sizeless) && !readable(audio));
+        let (offered, refused) = output_formats(&[mjpeg, audio, h264, mjpeg, sizeless]);
+        assert_eq!(offered, [mjpeg, h264], "in order, each once");
+        assert_eq!(refused, [audio, sizeless]);
+        assert_eq!(output_formats(&[]).0, [h264], "H.264 alone");
+        assert_eq!(output_formats(&[audio]), (vec![h264], vec![audio]));
+    }
+
+    #[test]
+    fn a_dump_is_named_after_its_input_and_the_time() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_796_199_300);
+        assert_eq!(dump_base("Video", at), "Video-20261202T081500Z");
+        assert_eq!(dump_base("Cam 1/2", at), "Cam_1_2-20261202T081500Z");
+        assert_eq!(dump_base("", UNIX_EPOCH), "video-19700101T000000Z");
+        // A leap day, and the end of a year.
+        assert_eq!(civil_date(19_782), (2024, 2, 29));
+        assert_eq!(civil_date(20_818), (2026, 12, 31));
+    }
+
+    fn coded(data: &[u8], key: bool, at: Option<Instant>) -> Coded {
+        Coded {
+            codec: Codec::H264,
+            data: data.to_vec(),
+            key,
+            at,
+        }
+    }
+
+    #[test]
+    fn a_dump_starts_at_a_key_picture_and_stops_at_its_limit() {
+        let counts = Arc::new(PictureCounts::default());
+        counts.frames.store(40, Ordering::Relaxed);
+        let mut dumping = Dumping::new(Vec::new(), Vec::new(), 10, counts, Arc::default()).unwrap();
+        let now = Instant::now();
+        let arrival = UNIX_EPOCH + Duration::from_secs(2);
+        // Before the first key picture: left out.
+        assert!(
+            !dumping
+                .picture(&coded(b"xx", false, None), now, arrival)
+                .unwrap()
+        );
+        let ahead = Some(now + Duration::from_micros(1500));
+        assert!(
+            !dumping
+                .picture(&coded(b"KEY", true, ahead), now, arrival)
+                .unwrap()
+        );
+        let late = now.checked_sub(Duration::from_millis(2));
+        assert!(
+            !dumping
+                .picture(&coded(b"pp", false, late), now, arrival)
+                .unwrap()
+        );
+        // Past 10 octets: full, and said once.
+        assert!(
+            dumping
+                .picture(&coded(b"KEY2KEY2", true, None), now, arrival)
+                .unwrap()
+        );
+        assert!(
+            !dumping
+                .picture(&coded(b"p", false, None), now, arrival)
+                .unwrap()
+        );
+        dumping.finish().unwrap();
+        assert_eq!(dumping.data, b"KEYpp");
+        let written = &dumping.written;
+        assert_eq!(written.pictures.load(Ordering::Relaxed), 2);
+        assert_eq!(written.bytes.load(Ordering::Relaxed), 5);
+        assert!(written.full.load(Ordering::Relaxed));
+        let times = String::from_utf8(dumping.times.clone()).unwrap();
+        let lines: Vec<&str> = times.lines().collect();
+        assert_eq!(lines[0], TIMES_HEADER);
+        assert_eq!(lines[1], "1,2000000000,1.500,3,1,40,0,0");
+        assert!(lines[2].starts_with("2,2000000000,-2.000,2,0,"));
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn a_dumps_files_are_new_and_readable_by_anyone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("avb-dump-test-{}", std::process::id()));
+        let at = UNIX_EPOCH + Duration::from_secs(1_796_199_300);
+        let (file, _, _) = dump_files(&folder.join("new"), "Video", Codec::Mjpeg, at).unwrap();
+        assert_eq!(
+            file,
+            folder.join("new").join("Video-20261202T081500Z.mjpeg")
+        );
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o044, 0o044, "group and others read it");
+        // The same second again: another name.
+        let (again, _, _) = dump_files(&folder.join("new"), "Video", Codec::Mjpeg, at).unwrap();
+        assert_eq!(again.file_name().unwrap(), "Video-20261202T081500Z-2.mjpeg");
+        assert!(folder.join("new/Video-20261202T081500Z-2.csv").exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -541,7 +541,7 @@ camera = true    # also a PipeWire camera, for MJPEG; off when left out
 - **What it isn't:** it has no channels, no audio port, clusters or
   maps, no virtual device and no ring; it is never a clock source and
   never sets the audio unit's rate. The entity says VIDEO_SINK for it.
-  Only inputs take video; an output marked `video` carries audio.
+  Outputs take video too, as the next section has it.
 - **Binding:** any controller's CONNECT_RX binds it, kept in the file as
   any binding is. While it is bound and its talker advertises, the
   daemon declares Listener Ready on the port, and withdraws it on
@@ -561,6 +561,34 @@ camera = true    # also a PipeWire camera, for MJPEG; off when left out
   shows one (below), else one of its own. Each picture is put back
   together and passed on as it came, when it is due, with no decoding;
   an H.264 stream has no camera, and the input counts its frames.
+- **A dump** (the user, 2026-12-03, for testing a video talker): with
+  `dump = "<folder>"`, off by default, the input writes the pictures it
+  takes to a new file in that folder each time it starts listening,
+  made as the first key picture comes and named after the input and the
+  time in UTC, as `Video-20261203T081500Z`. The pictures' codec, not the
+  input's format, decides the file: H.264 goes to an Annex B `.h264`
+  from that key picture, MJPEG to a `.mjpeg` of each JPEG after the last;
+  both play with FFmpeg as they are (`ffplay -f mjpeg` for MJPEG).
+  Beside each, a `.csv` has a line per picture: its number, when it
+  came (UTC, ns), how long before it was due (ms; negative where late),
+  its size, whether it is a key picture, and the frames received, lost
+  and pictures dropped so far. A file takes `dump_limit_mb` (512) at
+  most, pictures past it left out; anyone may read the files, as a root
+  daemon writes them. The status's stream has `dump` with the file,
+  pictures and bytes so far. A dump takes the place of a camera.
+  - **A dump listener on another computer,** as one is run for testing a
+    talker (the esp dev host, 2026-12-03, as root through systemd-run
+    with its own `--config`): it is a whole daemon, so two things come
+    with it. Where the port has PAUSE or EEE on, it runs avb-link@ on
+    the interface, as on any port it runs, turning both off and setting
+    one transmit queue; the link drops for a few seconds and gPTP loses
+    its grandmaster for a few more, before any stream is bound. Run it
+    a little ahead, or on a port already set so. The settings stay until
+    the next boot; avb-link-reset@ only takes the link down and up, and
+    restores nothing. And beside the entities its file lists, it runs
+    the computer's default entity, named after its host name, with
+    devices only where a PipeWire session runs: none under root on a
+    headless host. Controllers see it until the daemon stops.
 
 - **Versions:** an avb-endpointd before the one that brought video reads
   a stream's `video` as nothing, and makes it an audio input with a
@@ -624,11 +652,64 @@ name = "esp-cam Video Stream Out"
   and gone, offline.
 
 
+## Video outputs
+
+An app such as plaa can send a camera's pictures to the network from a
+video output on one of the daemon's entities (the user, 2026-12-03,
+"add video talker ability to plaa"). The daemon describes and reserves
+the stream; the app sends the pictures itself, as an app takes a video
+input's off the port. Off by default.
+
+```toml
+[[endpoint.stream]]
+direction = "out"
+name = "Video"
+channels = 0
+video = true
+formats = ["0x030200800000a05a", "0x0302010000000000"]   # H.264 alone when left out
+interval_frames = 1                                       # 1 to 4; 1 when left out
+wake = "dbus:run.plaa"                                    # the app that sends it
+```
+
+- **Adding one:** `EndpointConfig::set_video_output(Some(formats))`
+  inside `config::edit` adds "Video", or sets what it offers, and gives
+  a new one the `wake` the entity's inputs have; `None` takes it away.
+  Like a video input, it comes after the outputs, pools included.
+- **Formats:** those the app can send without coding the pictures
+  again, the first current until a controller picks another: H.264, or
+  progressive MJPEG of a size a multiple of 8 up to 2040 (RFC 2435's
+  limit, so a 2560x1440 camera sends H.264 alone). A format a listener
+  here wouldn't read is left out, with a journal line; with none left,
+  it offers H.264. A controller's SET_STREAM_FORMAT is taken only while
+  no listener is ready, and kept in the file.
+- **Its reservation:** class B, whatever the format, at priority 2 on
+  VLAN 2: frames of up to 1500 octets of AVTP, `interval_frames` (1)
+  each 250 us interval, about 49 Mbit/s each; max transit time 50 ms
+  unless a controller sets another. The daemon declares its Talker
+  Advertise whenever the output is configured, as it does for audio.
+- **The status** tells the app what it may send: the stream's `talker`
+  has `stream_id`, `destination`, `vlan`, `pcp`, `class`,
+  `max_frame_size`, `interval_frames`, `transit_ns`, `format`, `ready`
+  (listeners ready, here and through the bridges) and `failed`. Its
+  `state` is "streaming" while one is ready, when the app sends, and
+  "waiting" otherwise. The app paces to what the status says: at most
+  `interval_frames` frames each interval of its class, each at most
+  `max_frame_size` octets of AVTP, so its payloads take
+  `max_frame_size` less 24, and 4 more for H.264's timestamp; each
+  picture presented `transit_ns` after its capture. `features` lists
+  `video-output`.
+- **What the daemon does and doesn't:** it answers controllers for the
+  output, its formats, stream info and max transit time, and wakes the
+  output's `wake` as the first listener gets ready. It sends no frames,
+  so its counters for the output count none.
+- **Not in AVB Lite:** a port running AVB Lite leaves the output idle.
+
 ## Waking an app
 
 An input can wake an app as it starts listening, so the app need not
 start at login to show what a controller connects here (the user,
-2026-12-02, "wake plaa on connect"). Off by default.
+2026-12-02, "wake plaa on connect"); a video output wakes the app that
+sends it as its first listener gets ready. Off by default.
 
 ```toml
 [[endpoint.stream]]
@@ -656,7 +737,7 @@ wake = "dbus:run.plaa"     # or "unit:<name>.service"
   as where the app isn't installed or no session bus runs, is said once
   until one works again.
 - **Who sets it:** `EndpointConfig::set_wake` sets or clears it on every
-  input an entity's entry lists, never its pools; an app sets single
+  input and video output an entity's entry lists, never its pools; an app sets single
   inputs through `StreamConfig::wake`. The status's `features` lists
   `wake` for a daemon that knows it: an older one reads the file without
   it, and drops it when it writes the file back.

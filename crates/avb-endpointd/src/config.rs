@@ -266,10 +266,12 @@ pub struct StreamConfig {
     /// and no audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
-    /// An input of compressed video, H.264 or MJPEG, rather than audio: it
-    /// has no channels and no audio, and is never a clock source. The
-    /// daemon reserves its stream and counts its frames; an app such as
-    /// plaa takes the pictures off the port itself.
+    /// A stream of compressed video, H.264 or MJPEG, rather than audio: it
+    /// has no channels and no audio, and is never a clock source. For an
+    /// input, the daemon reserves its stream and counts its frames; an
+    /// app such as plaa takes the pictures off the port itself. For an
+    /// output, the daemon advertises its stream and the status says how
+    /// it is reserved; an app such as plaa sends the pictures itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub video: bool,
     /// For a video input, a PipeWire camera apps show as a webcam's while
@@ -323,11 +325,36 @@ pub struct StreamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_frames: Option<u32>,
     /// For an input, the app to wake as it starts listening, bound by any
-    /// controller and its talker advertising: `"dbus:<name>"`, an app
-    /// owning that D-Bus name, asked for its "avb-connected" action, or
-    /// `"unit:<name>.service"`, a user unit started. None when left out.
+    /// controller and its talker advertising; for a video output, as a
+    /// listener first gets ready for its stream, which its app then
+    /// sends: `"dbus:<name>"`, an app owning that D-Bus name, asked for
+    /// its "avb-connected" action, or `"unit:<name>.service"`, a user unit
+    /// started. None when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
+    /// For a video output, the stream formats it offers, in hex, the
+    /// first current until a controller picks another: those its app can
+    /// send, H.264 or MJPEG of a size in multiples of eight up to 2040.
+    /// H.264 alone when left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<String>,
+    /// For a video output, the frames each class B interval its stream
+    /// reserves, 1 to 4, each the most an Ethernet frame carries; 1 when
+    /// left out, about 49 Mbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_frames: Option<u8>,
+    /// For a video input, a folder the pictures it takes are written to
+    /// as they come: a file of them each time it starts listening, H.264
+    /// as an Annex B `.h264` from its first key picture, MJPEG as the
+    /// JPEGs one after another in a `.mjpeg`, and a `.csv` beside it of
+    /// when each came. Off when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<String>,
+    /// For a video input with a `dump`, the most each file of pictures
+    /// takes, in megabytes; pictures past it are left out. 512 when left
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_limit_mb: Option<u32>,
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -354,6 +381,10 @@ impl StreamConfig {
             class: SrClass::A,
             ring_frames: None,
             wake: None,
+            formats: Vec::new(),
+            interval_frames: None,
+            dump: None,
+            dump_limit_mb: None,
         }
     }
 
@@ -376,9 +407,54 @@ impl StreamConfig {
         }
     }
 
+    /// A new video output named `name`, offering `formats`, the first
+    /// current: H.264 alone where none are given.
+    pub fn video_output(name: impl Into<String>, formats: &[StreamFormat]) -> Self {
+        StreamConfig {
+            video: true,
+            name: name.into(),
+            channels: 0,
+            formats: formats
+                .iter()
+                .map(|format| format!("{:#018x}", format.0))
+                .collect(),
+            ..StreamConfig::new(Direction::Out)
+        }
+    }
+
     /// Whether it carries audio: neither a media clock nor video.
     pub fn has_audio(&self) -> bool {
         !self.clock && !self.video
+    }
+
+    /// Whether it is a video output, whose pictures an app sends.
+    pub fn is_video_output(&self) -> bool {
+        self.video && self.direction == Direction::Out
+    }
+
+    /// The formats a video output's `formats` lists, as written: those
+    /// that don't read as hex left out.
+    pub fn offered_formats(&self) -> Vec<StreamFormat> {
+        self.formats
+            .iter()
+            .filter_map(|text| parse_format(text))
+            .collect()
+    }
+
+    /// The frames each class B interval a video output reserves, 1 to 4.
+    pub fn video_interval_frames(&self) -> u16 {
+        u16::from(self.interval_frames.unwrap_or(1).clamp(1, 4))
+    }
+
+    /// Where a video input writes its pictures, and the most each file
+    /// takes in bytes; none where it writes none.
+    pub fn dump_to(&self) -> Option<(PathBuf, u64)> {
+        if !self.video || self.direction != Direction::In {
+            return None;
+        }
+        let folder = self.dump.as_deref().filter(|folder| !folder.is_empty())?;
+        let limit = u64::from(self.dump_limit_mb.unwrap_or(512)) * 1_000_000;
+        Some((folder.into(), limit))
     }
 
     /// Whether it shows as a PipeWire camera while it listens.
@@ -716,13 +792,14 @@ impl EndpointConfig {
         }
     }
 
-    /// Sets the app each of its inputs the file lists wakes, `wake` as
-    /// [`StreamConfig::wake`] takes it, or none: never its pools'. Whether
-    /// the file changed.
+    /// Sets the app each of its inputs and video outputs the file lists
+    /// wakes, `wake` as [`StreamConfig::wake`] takes it, or none: never
+    /// its pools'. Whether the file changed.
     pub fn set_wake(&mut self, wake: Option<&str>) -> bool {
         let mut changed = false;
         for stream in &mut self.streams {
-            if stream.direction != Direction::In || stream.is_pool() || stream.is_camera_pool() {
+            let wakes = stream.direction == Direction::In || stream.is_video_output();
+            if !wakes || stream.is_pool() || stream.is_camera_pool() {
                 continue;
             }
             let wanted = wake.map(str::to_owned);
@@ -747,6 +824,50 @@ impl EndpointConfig {
             self.streams.push(StreamConfig::video_input("Video"));
         }
         !has
+    }
+
+    /// Gives the entity a video output, "Video", after its streams,
+    /// offering `formats`, the first current; or, where they are already
+    /// what it offers, leaves it; or with none, takes its video outputs
+    /// away. A new one wakes the app its inputs wake. Whether the file
+    /// changed. Its other streams keep their places, so controllers'
+    /// bindings to them carry over; the entity's model changes, so they
+    /// read it again.
+    pub fn set_video_output(&mut self, formats: Option<&[StreamFormat]>) -> bool {
+        let Some(formats) = formats else {
+            let before = self.streams.len();
+            self.streams.retain(|stream| !stream.is_video_output());
+            return self.streams.len() != before;
+        };
+        let wanted = StreamConfig::video_output("Video", formats).formats;
+        if let Some(stream) = self
+            .streams
+            .iter_mut()
+            .find(|stream| stream.is_video_output())
+        {
+            if stream.formats == wanted {
+                return false;
+            }
+            stream.formats = wanted;
+            // The format chosen before, where it is still offered, stays.
+            if stream
+                .stream_format()
+                .is_some_and(|chosen| !formats.contains(&chosen))
+            {
+                stream.format = None;
+            }
+            return true;
+        }
+        let wake = self
+            .streams
+            .iter()
+            .filter(|stream| !stream.is_pool() && !stream.is_camera_pool())
+            .find_map(|stream| stream.wake.clone());
+        self.streams.push(StreamConfig {
+            wake,
+            ..StreamConfig::video_output("Video", formats)
+        });
+        true
     }
 }
 

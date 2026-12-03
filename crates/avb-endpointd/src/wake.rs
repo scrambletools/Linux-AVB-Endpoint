@@ -1,8 +1,10 @@
-//! Waking an app as one of the daemon's inputs starts listening, so the
-//! app needs no start at login (the user, 2026-12-02, "wake plaa on
-//! connect"): an input's `wake` names it, `"dbus:<name>"` or
-//! `"unit:<name>.service"`. Once per listening start, no more than once
-//! every [`COOLDOWN`] for an input, and with a journal line.
+//! Waking an app as one of the daemon's inputs starts listening, or a
+//! listener first gets ready for a video output, whose app sends it, so
+//! the app needs no start at login (the user, 2026-12-02, "wake plaa on
+//! connect"): the stream's `wake` names it, `"dbus:<name>"` or
+//! `"unit:<name>.service"`. Once per listening start or first listener,
+//! no more than once every [`COOLDOWN`] for a stream, and with a journal
+//! line.
 //!
 //! - **D-Bus:** the app owning the name on the session bus, started by
 //!   the bus where it isn't running, is asked for its "avb-connected"
@@ -114,24 +116,25 @@ fn is_unit_name(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ":_.@-".contains(c))
 }
 
-/// When each input last woke its app, and which apps' wakes are failing,
+/// When each stream last woke its app, and which apps' wakes are failing,
 /// so a failure is said once until a wake works again.
 #[derive(Default)]
 pub struct Waker {
-    last: HashMap<(usize, u16), Instant>,
+    last: HashMap<(usize, u16, bool), Instant>,
     failing: Arc<Mutex<HashSet<Wake>>>,
 }
 
 impl Waker {
-    /// Whether input `input` may wake its app at `now`: not within
-    /// [`COOLDOWN`] of its last; noted as its last if so.
-    pub fn due(&mut self, input: (usize, u16), now: Instant) -> bool {
+    /// Whether a stream may wake its app at `now`, as its endpoint, index
+    /// and whether it is an output say it: not within [`COOLDOWN`] of its
+    /// last; noted as its last if so.
+    pub fn due(&mut self, stream: (usize, u16, bool), now: Instant) -> bool {
         let due = self
             .last
-            .get(&input)
+            .get(&stream)
             .is_none_or(|last| now.duration_since(*last) >= COOLDOWN);
         if due {
-            self.last.insert(input, now);
+            self.last.insert(stream, now);
         }
         due
     }
@@ -246,15 +249,19 @@ mod tests {
     }
 
     #[test]
-    fn an_input_wakes_no_more_than_once_a_cooldown() {
+    fn a_stream_wakes_no_more_than_once_a_cooldown() {
         let mut waker = Waker::default();
         let start = Instant::now();
-        assert!(waker.due((0, 5), start));
-        assert!(!waker.due((0, 5), start + Duration::from_secs(9)));
+        assert!(waker.due((0, 5, false), start));
+        assert!(!waker.due((0, 5, false), start + Duration::from_secs(9)));
         assert!(
-            waker.due((0, 1), start + Duration::from_secs(9)),
+            waker.due((0, 1, false), start + Duration::from_secs(9)),
             "another input"
         );
-        assert!(waker.due((0, 5), start + COOLDOWN));
+        assert!(
+            waker.due((0, 5, true), start + Duration::from_secs(9)),
+            "the output of the same index"
+        );
+        assert!(waker.due((0, 5, false), start + COOLDOWN));
     }
 }

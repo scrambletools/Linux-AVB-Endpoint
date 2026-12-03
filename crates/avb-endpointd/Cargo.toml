@@ -64,6 +64,10 @@ required-features = ["ring"]
 name = "video_bind"
 required-features = ["ring"]
 
+[[example]]
+name = "video_send"
+required-features = ["daemon"]
+
 # For an app's tests: a simulated room, and the least of an app.
 [[example]]
 name = "ring_room"

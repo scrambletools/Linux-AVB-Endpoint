@@ -351,8 +351,10 @@ pub struct EndpointStatus {
 
 /// The settings a daemon lists in its status's `features`: `video` and
 /// `camera` on an input, `cameras` and `[[camera]]` in the file, `wake` on
-/// an input.
-pub const FEATURES: [&str; 3] = ["video", "cameras", "wake"];
+/// an input, `video` with `formats` and `interval_frames` and `wake` on an
+/// output (`video-output`), and `dump` with `dump_limit_mb` on a video
+/// input.
+pub const FEATURES: [&str; 5] = ["video", "cameras", "wake", "video-output", "dump"];
 
 /// One of a device's streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,7 +364,7 @@ pub struct StreamStatus {
     /// A media clock stream rather than audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
-    /// A video input rather than audio.
+    /// A video stream rather than audio.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub video: bool,
     pub name: String,
@@ -372,10 +374,19 @@ pub struct StreamStatus {
     /// clock or video stream.
     pub audio: String,
     /// What it is doing: streaming, waiting, listening, bound or unbound.
+    /// A video output is "streaming" while a listener is ready for it,
+    /// when its app sends.
     pub state: String,
     /// What keeps it from streaming or listening, where something does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Blocked>,
+    /// For a video output, its stream as the daemon advertises it, for the
+    /// app that sends its pictures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talker: Option<TalkerStatus>,
+    /// For a video input with a `dump`, the file it writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<DumpStatus>,
 }
 
 impl Default for StreamStatus {
@@ -389,8 +400,55 @@ impl Default for StreamStatus {
             audio: String::new(),
             state: String::new(),
             blocked: None,
+            talker: None,
+            dump: None,
         }
     }
+}
+
+/// A video output's stream, as the daemon advertises it and its app
+/// sends it: each frame to `destination`, tagged with `vlan` and `pcp`,
+/// at most `interval_frames` each interval of `class` and each at most
+/// `max_frame_size` octets of AVTP, the bridges dropping any beyond;
+/// presentation times `transit_ns` after each picture's capture.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TalkerStatus {
+    /// As "0x" and 16 hex digits.
+    pub stream_id: String,
+    /// As "91:e0:f0:00:fe:00"; empty until MAAP gives one.
+    pub destination: String,
+    pub vlan: u16,
+    pub pcp: u8,
+    /// "A", 125 us intervals, or "B", 250 us.
+    pub class: String,
+    /// The most octets of a frame's AVTP data unit, its stream header
+    /// included: 24 octets, then 4 more of H.264's timestamp, then the
+    /// payload.
+    pub max_frame_size: u16,
+    pub interval_frames: u16,
+    pub transit_ns: u32,
+    /// The current stream format, as "0x" and 16 hex digits.
+    pub format: String,
+    /// Listeners ready for the stream, here and through the bridges: the
+    /// app sends while there is one.
+    pub ready: u16,
+    /// Whether a bridge said it can't carry the stream to a listener,
+    /// such as for its bandwidth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+/// The file a video input writes its pictures to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DumpStatus {
+    pub file: String,
+    pub pictures: u64,
+    pub bytes: u64,
+    /// Whether it reached its limit, leaving pictures out since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 /// The daemon's exit statuses that are not crashes, which its unit does
@@ -578,6 +636,7 @@ mod tests {
                     audio: "virtual".into(),
                     state: "waiting".into(),
                     blocked: Some(Blocked::NoDevice),
+                    ..StreamStatus::default()
                 }],
             }],
             devices: vec![DeviceStatus {

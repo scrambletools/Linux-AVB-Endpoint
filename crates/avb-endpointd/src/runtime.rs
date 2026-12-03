@@ -56,9 +56,9 @@ use crate::sharing::{self, Server, Sharers};
 use crate::signal;
 use crate::status::{
     Blocked, ClockStatus, DaemonStatus, EndpointStatus, Setup, SharerStatus, StreamStatus,
-    status_path,
+    TalkerStatus, status_path,
 };
-use crate::video::{self, CameraFeed, VideoCount};
+use crate::video::{self, CameraFeed, VideoCount, VideoDump};
 
 mod cameras;
 use crate::watch::{self, Watch};
@@ -348,6 +348,13 @@ struct Out(usize, u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct In(usize, u16);
 
+/// A stream whose `wake` names an app to wake.
+#[derive(Debug, Clone, Copy)]
+enum Waking {
+    Input(In),
+    Output(Out),
+}
+
 /// What runs for one of an endpoint's stream outputs.
 #[derive(Default)]
 struct OutputState {
@@ -380,6 +387,11 @@ struct OutputState {
     given_up: [Option<Duration>; GENERATIONS as usize],
     /// In AVB Lite, where its copies go and whom it refuses.
     lite: LiteTalker,
+    /// For a video output, the listeners ready for its stream, which its
+    /// app sends while there are any; and whether a bridge said it can't
+    /// carry the stream to one.
+    app_ready: u16,
+    app_failed: bool,
 }
 
 /// A talker here in AVB Lite, ours or a program's: where its copies go,
@@ -444,6 +456,8 @@ enum Listening {
     Video(VideoCount),
     /// A video stream's MJPEG pictures, shown on a PipeWire camera.
     Camera(CameraFeed),
+    /// A video stream's pictures, written to a file.
+    Dump(VideoDump),
 }
 
 impl Listening {
@@ -452,6 +466,7 @@ impl Listening {
             Listening::Audio(listener) => listener.stats(),
             Listening::Video(counting) => counting.stats(),
             Listening::Camera(feed) => feed.stats(),
+            Listening::Dump(dump) => dump.stats(),
         }
     }
 
@@ -459,14 +474,14 @@ impl Listening {
     fn take_peak(&self) -> f32 {
         match self {
             Listening::Audio(listener) => listener.take_peak(),
-            Listening::Video(_) | Listening::Camera(_) => 0.0,
+            Listening::Video(_) | Listening::Camera(_) | Listening::Dump(_) => 0.0,
         }
     }
 
     fn take_peaks(&self) -> [f32; 2] {
         match self {
             Listening::Audio(listener) => listener.take_peaks(),
-            Listening::Video(_) | Listening::Camera(_) => [0.0; 2],
+            Listening::Video(_) | Listening::Camera(_) | Listening::Dump(_) => [0.0; 2],
         }
     }
 }
@@ -624,7 +639,13 @@ impl Endpoint {
     fn begin(&mut self, now: Instant) {
         // The max transit times and mappings controllers set before.
         for (at, place) in self.out_streams.iter().enumerate() {
-            if let Some(nanoseconds) = self.streams[*place].transit {
+            let stream = &self.streams[*place];
+            // A video output's pictures take class B's longer way, and
+            // its format no class of its own.
+            let transit = stream
+                .transit
+                .or_else(|| stream.is_video_output().then_some(video::OUTPUT_TRANSIT));
+            if let Some(nanoseconds) = transit {
                 self.entity.restore_max_transit_time(at as u16, nanoseconds);
             }
         }
@@ -697,16 +718,24 @@ impl Endpoint {
         pools: Pools,
     ) -> Self {
         let mut streams = config.stream_configs();
-        // Video goes only to inputs: no talker here sends it yet.
-        for stream in &mut streams {
-            if stream.video && stream.direction == Direction::Out {
-                log(format!(
-                    "{}: {} is an output, and only inputs take video; it carries audio",
-                    config.name, stream.name
-                ));
-                stream.video = false;
-            }
-        }
+        // A video output offers the formats its app can send that a
+        // listener here would read; H.264 alone where it lists none.
+        let video_outputs: Vec<Vec<StreamFormat>> = streams
+            .iter()
+            .map(|stream| {
+                if !stream.is_video_output() {
+                    return Vec::new();
+                }
+                let (offered, refused) = video::output_formats(&stream.offered_formats());
+                for format in refused {
+                    log(format!(
+                        "{}: {} doesn't offer {:#018x}: no H.264, nor MJPEG of a size",
+                        config.name, stream.name, format.0
+                    ));
+                }
+                offered
+            })
+            .collect();
         let configured = streams.len();
         // The default entity carries the pools after its own streams: a
         // talker for each destination an app plays into at once, a
@@ -773,7 +802,10 @@ impl Endpoint {
                 };
             }
             if stream.video {
-                let formats = video::formats();
+                let formats = match video_outputs.get(place) {
+                    Some(offered) if output => offered.clone(),
+                    _ => video::formats(),
+                };
                 let current_format = stream
                     .stream_format()
                     .filter(|wanted| formats.contains(wanted))
@@ -3142,9 +3174,11 @@ impl Runtime {
                 .outputs
                 .get(at)
                 .map(|stream| format!("{:#018x}", stream.current_format.0));
+            let video_output = streams[*place].is_video_output();
             streams[*place].transit = (!endpoint.entity.max_transit_time_is_default(at as u16))
                 .then(|| endpoint.entity.max_transit_time(at as u16))
-                .flatten();
+                .flatten()
+                .filter(|&nanoseconds| !(video_output && nanoseconds == video::OUTPUT_TRANSIT));
         }
         let source = model.clock_source_input(model.clock_source);
         for (at, place) in endpoint.in_streams.iter().enumerate() {
@@ -3856,12 +3890,13 @@ impl Runtime {
     /// The priority an output's frames go out on: AVB Lite's, else its SR
     /// class's, as its format decides.
     fn priority(&self, out: Out) -> u8 {
+        // Video goes in class B, whatever its format.
         let class_b = self.endpoints[out.0]
             .entity
             .model()
             .outputs
             .get(usize::from(out.1))
-            .is_some_and(StreamModel::class_b);
+            .is_some_and(|stream| stream.class_b() || stream.current_format.is_video());
         if self.lite.is_some() {
             LITE_PRIORITY
         } else if class_b {
@@ -3882,7 +3917,19 @@ impl Runtime {
             .outputs
             .get(usize::from(out.1))?
             .current_format;
-        let media = avb_stream::media::Media::of(format)?;
+        // Video, sent by its app: the whole of an Ethernet frame, as many
+        // each class B interval as the output asks; audio one frame each
+        // interval of its class, which its format decides, of the size
+        // the format makes.
+        let (max_frame_size, max_interval_frames) = if format.is_video() {
+            (
+                video::OUTPUT_FRAME_SIZE,
+                endpoint.out_config(out.1).video_interval_frames(),
+            )
+        } else {
+            let media = avb_stream::media::Media::of(format)?;
+            (media.pdu_length() as u16, 1)
+        };
         Some(TalkerDeclaration {
             stream_id: stream_id.0,
             destination,
@@ -3891,10 +3938,8 @@ impl Runtime {
             } else {
                 VLAN
             },
-            max_frame_size: media.pdu_length() as u16,
-            // One frame each interval of its class, which its format
-            // decides.
-            max_interval_frames: 1,
+            max_frame_size,
+            max_interval_frames,
             priority: self.priority(out),
             rank: true,
             accumulated_latency: TALKER_LATENCY,
@@ -4492,6 +4537,32 @@ impl Runtime {
         );
         let addressed = self.addressed();
         let name = self.out_name(out);
+        // A video output's app sends its pictures while a listener is
+        // ready, and is woken as the first gets ready.
+        if self.endpoints[out.0].out_config(out.1).is_video_output() {
+            let failed = self.listener_states.get(&stream_id.0).is_some_and(|state| {
+                matches!(
+                    state,
+                    ListenerState::AskingFailed | ListenerState::ReadyFailed
+                )
+            });
+            let sending = ready && addressed;
+            let output = self.output_mut(out);
+            let was = output.app_ready > 0;
+            output.app_ready = if sending {
+                listeners.min(usize::from(u16::MAX)) as u16
+            } else {
+                0
+            };
+            output.app_failed = failed;
+            if sending && !was {
+                log(format!("{name}: a listener is ready; its app sends"));
+                self.wake_app(Waking::Output(out));
+            } else if !sending && was {
+                log(format!("{name}: no listener ready; its app stops"));
+            }
+            return;
+        }
         let output = self.output_mut(out);
         if ready && output.talker.is_none() && output.redeclare_at.is_none() && addressed {
             log(format!("{name}: a listener is ready, streaming"));
@@ -4519,6 +4590,10 @@ impl Runtime {
         let lite = self.lite.is_some();
         let name = self.out_name(out);
         let format = stream.current_format;
+        // A video output's app sends its pictures, not the daemon.
+        if format.is_video() {
+            return;
+        }
         let ring = self.output(out).ring.clone();
         let source = match (&self.output(out).device, &self.output(out).pool_source) {
             (Some(device), _) => Source::Shared(device.shared()),
@@ -4901,7 +4976,7 @@ impl Runtime {
                 state.listener = Some(Listening::Audio(listener));
                 state.listening_to = Some(stream);
                 state.run = analysis.map(|analysis| signal::Run::new(analysis, format));
-                self.wake_app(input);
+                self.wake_app(Waking::Input(input));
             }
             Err(error) => log(format!("{name}: could not listen: {error}")),
         }
@@ -4919,6 +4994,46 @@ impl Runtime {
         destinations: &[MacAddress],
     ) {
         let name = self.in_name(input);
+        // Written to a file, where the input says where.
+        let endpoint = &self.endpoints[input.0];
+        if let Some((folder, limit)) = endpoint.in_config(input.1).dump_to() {
+            let model = endpoint.entity.model();
+            let Some(stream_model) = model.inputs.get(usize::from(input.1)) else {
+                return;
+            };
+            let started = destinations
+                .first()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no destination"));
+            let started = started.and_then(|destination| {
+                VideoDump::start(
+                    &self.interface,
+                    stream.stream_id.0,
+                    *destination,
+                    &folder,
+                    &stream_model.name,
+                    name.clone(),
+                    limit,
+                )
+            });
+            match started {
+                Ok(dump) => {
+                    log(format!(
+                        "{name}: listening to {}, dumping to {}",
+                        stream.stream_id,
+                        folder.display()
+                    ));
+                    let state = self.input_mut(input);
+                    state.listener = Some(Listening::Dump(dump));
+                    state.listening_to = Some(stream);
+                    self.wake_app(Waking::Input(input));
+                    return;
+                }
+                Err(error) => log(format!(
+                    "{name}: can't write to {}: {error}; counting its frames",
+                    folder.display()
+                )),
+            }
+        }
         // Its talker's camera, where the file shows it; else a camera of
         // its own while it listens, where the input is a camera.
         let talker = self.endpoints[input.0]
@@ -4936,7 +5051,7 @@ impl Runtime {
             let state = self.input_mut(input);
             state.listener = Some(Listening::Camera(feed));
             state.listening_to = Some(stream);
-            self.wake_app(input);
+            self.wake_app(Waking::Input(input));
             return;
         }
         match VideoCount::start(&self.interface, stream.stream_id.0, destinations) {
@@ -4945,26 +5060,35 @@ impl Runtime {
                 let state = self.input_mut(input);
                 state.listener = Some(Listening::Video(counting));
                 state.listening_to = Some(stream);
-                self.wake_app(input);
+                self.wake_app(Waking::Input(input));
             }
             Err(error) => log(format!("{name}: could not listen: {error}")),
         }
     }
 
-    /// Wakes the app `input` names in its `wake`, as it starts listening:
-    /// no more than once a cooldown, said in the journal, and said once
-    /// where the setting names no app.
-    fn wake_app(&mut self, input: In) {
-        let Some(text) = self.endpoints[input.0].in_config(input.1).wake.clone() else {
+    /// Wakes the app a stream names in its `wake`, as an input starts
+    /// listening or a video output's first listener gets ready: no more
+    /// than once a cooldown, said in the journal, and said once where the
+    /// setting names no app.
+    fn wake_app(&mut self, stream: Waking) {
+        let (wake, name, key) = match stream {
+            Waking::Input(input) => (
+                self.endpoints[input.0].in_config(input.1).wake.clone(),
+                self.in_name(input),
+                (input.0, input.1, false),
+            ),
+            Waking::Output(out) => (
+                self.endpoints[out.0].out_config(out.1).wake.clone(),
+                self.out_name(out),
+                (out.0, out.1, true),
+            ),
+        };
+        let Some(text) = wake else {
             return;
         };
-        if !self
-            .waker
-            .due((input.0, input.1), std::time::Instant::now())
-        {
+        if !self.waker.due(key, std::time::Instant::now()) {
             return;
         }
-        let name = self.in_name(input);
         match crate::wake::Wake::parse(&text) {
             Some(wake) => {
                 log(format!("{name}: waking {text}"));
@@ -5331,7 +5455,7 @@ impl Runtime {
                     continue;
                 };
                 let stats = listener.stats();
-                if let Listening::Video(_) | Listening::Camera(_) = listener {
+                if let Listening::Video(_) | Listening::Camera(_) | Listening::Dump(_) = listener {
                     log(format!(
                         "{}: received {} frames, {} out of sequence, {}",
                         endpoint.stream_name(true, at as u16),
@@ -6778,16 +6902,17 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             let output = endpoint.out_streams.iter().position(|at| *at == place);
             let input = endpoint.in_streams.iter().position(|at| *at == place);
             let (name, state, running, device) = match (output, input) {
-                (Some(at), _) => (
-                    model.outputs.get(at).map(|stream| stream.name.clone()),
-                    if endpoint.outputs[at].talker.is_some() {
-                        "streaming"
-                    } else {
-                        "waiting"
-                    },
-                    endpoint.outputs[at].talker.is_some(),
-                    endpoint.outputs[at].device.is_some(),
-                ),
+                (Some(at), _) => {
+                    // A video output streams while its app sends.
+                    let output = &endpoint.outputs[at];
+                    let sending = output.talker.is_some() || output.app_ready > 0;
+                    (
+                        model.outputs.get(at).map(|stream| stream.name.clone()),
+                        if sending { "streaming" } else { "waiting" },
+                        sending,
+                        output.device.is_some(),
+                    )
+                }
                 (_, Some(at)) => (
                     model.inputs.get(at).map(|stream| stream.name.clone()),
                     if endpoint.inputs[at].listener.is_some() {
@@ -6809,7 +6934,16 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             } else {
                 blocked
             };
+            let talker = output
+                .filter(|_| stream.is_video_output())
+                .and_then(|at| talker_status(endpoint, at as u16));
+            let dump = input.and_then(|at| match &endpoint.inputs[at].listener {
+                Some(Listening::Dump(dump)) => Some(dump.status()),
+                _ => None,
+            });
             StreamStatus {
+                talker,
+                dump,
                 direction: stream.direction,
                 clock: stream.clock,
                 video: stream.video,
@@ -6829,6 +6963,39 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             }
         })
         .collect()
+}
+
+/// A video output's stream as the daemon advertises it, for the app that
+/// sends it; none until the entity runs.
+fn talker_status(endpoint: &Endpoint, at: u16) -> Option<TalkerStatus> {
+    let (stream_id, destination) = endpoint.entity.output_stream(at)?;
+    let format = endpoint
+        .entity
+        .model()
+        .outputs
+        .get(usize::from(at))?
+        .current_format;
+    let output = endpoint.outputs.get(usize::from(at))?;
+    Some(TalkerStatus {
+        stream_id: format!("0x{:016x}", stream_id.0),
+        destination: if destination == UNADDRESSED {
+            String::new()
+        } else {
+            destination.to_string()
+        },
+        vlan: VLAN,
+        pcp: CLASS_B_PRIORITY,
+        class: "B".into(),
+        max_frame_size: video::OUTPUT_FRAME_SIZE,
+        interval_frames: endpoint.out_config(at).video_interval_frames(),
+        transit_ns: endpoint
+            .entity
+            .max_transit_time(at)
+            .unwrap_or(video::OUTPUT_TRANSIT),
+        format: format!("{:#018x}", format.0),
+        ready: output.app_ready,
+        failed: output.app_failed,
+    })
 }
 
 fn is_talker(attribute_type: u8) -> bool {
@@ -7468,14 +7635,97 @@ mod tests {
         });
         let device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (0, 0));
         assert_eq!(device.entity.model().inputs[1].current_format, mjpeg);
+    }
 
-        // An output can't take video, and carries audio instead.
-        let device = endpoint(vec![StreamConfig {
-            video: true,
-            ..StreamConfig::new(Direction::Out)
-        }]);
-        assert!(!device.out_config(0).video);
-        assert!(!device.entity.model().outputs[0].current_format.is_video());
+    /// A video output comes after the pools too, offering the formats its
+    /// app sends that a listener here reads, in class B: the whole of an
+    /// Ethernet frame each interval, about 49 Mbit/s, presented 50 ms on.
+    #[test]
+    fn a_video_output_offers_what_its_app_sends() {
+        let mjpeg = avb_stream::cvf::mjpeg_format(0, 1280, 720);
+        let h264 = avb_stream::cvf::h264_format();
+        let audio = StreamFormat(0x0205_0220_0080_6000);
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        config.set_wake(Some("dbus:run.plaa"));
+        assert!(config.set_video_output(Some(&[mjpeg, audio, h264])));
+        assert!(
+            !config.set_video_output(Some(&[mjpeg, audio, h264])),
+            "as it was"
+        );
+        let output = config.streams.last().unwrap();
+        assert_eq!(
+            output.wake.as_deref(),
+            Some("dbus:run.plaa"),
+            "its inputs' app"
+        );
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let mut device = Endpoint::new(
+            config.clone(),
+            0x70,
+            mac,
+            "enp2s0",
+            ClockIdentity(1),
+            (2, 0),
+        );
+        let model = device.entity.model();
+        let names: Vec<&str> = model
+            .outputs
+            .iter()
+            .map(|stream| stream.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Playback", "Destination 1", "Destination 2", "Video"]
+        );
+        let video = &model.outputs[3];
+        assert_eq!(video.formats, [mjpeg, h264], "the audio format left out");
+        assert_eq!(video.current_format, mjpeg);
+        assert_eq!(video.channels, 0);
+        assert!(device.out_config(3).is_video_output());
+        assert_eq!(model.current_sampling_rate, 48_000);
+
+        device.begin(Instant::from_millis(0));
+        assert_eq!(
+            device.entity.max_transit_time(3),
+            Some(video::OUTPUT_TRANSIT)
+        );
+        let status = talker_status(&device, 3).unwrap();
+        assert_eq!(
+            status.stream_id,
+            format!("0x{:016x}", output_stream(mac, 0x70, 3).0)
+        );
+        assert_eq!(status.destination, "", "no address yet");
+        assert_eq!(
+            (status.vlan, status.pcp, status.class.as_str()),
+            (VLAN, 2, "B")
+        );
+        assert_eq!((status.max_frame_size, status.interval_frames), (1500, 1));
+        assert_eq!(status.transit_ns, 50_000_000);
+        assert_eq!(status.format, "0x030200800000a05a");
+        assert_eq!((status.ready, status.failed), (0, false));
+        assert!(talker_status(&device, 0).is_some(), "any output has one");
+        let statuses = stream_statuses(&device, None);
+        let row = statuses.iter().find(|row| row.name == "Video").unwrap();
+        assert!(row.talker.is_some() && row.video && row.audio == "none");
+        assert!(statuses.iter().filter(|row| row.talker.is_some()).count() == 1);
+        // Its reservation: 1500 octets and the frame's overhead, 4000 times
+        // a second.
+        let reservation = Reservation {
+            max_frame_size: video::OUTPUT_FRAME_SIZE,
+            max_interval_frames: 1,
+            priority: CLASS_B_PRIORITY,
+        };
+        assert_eq!(reservation.bandwidth() * 8, 49_344_000);
+
+        // Other formats: the one chosen goes where it isn't offered.
+        config.streams.last_mut().unwrap().format = Some(format!("{:#018x}", mjpeg.0));
+        assert!(config.set_video_output(Some(&[h264])));
+        assert_eq!(config.streams.last().unwrap().format, None);
+        assert_eq!(config.streams.last().unwrap().video_interval_frames(), 1);
+        config.streams.last_mut().unwrap().interval_frames = Some(9);
+        assert_eq!(config.streams.last().unwrap().video_interval_frames(), 4);
+        assert!(config.set_video_output(None));
+        assert!(!config.streams.iter().any(StreamConfig::is_video_output));
     }
 
     /// A stream added to an entity leaves the others running as before,
