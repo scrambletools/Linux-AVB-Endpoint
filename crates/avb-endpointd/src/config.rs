@@ -623,10 +623,30 @@ pub struct EndpointConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub name: String,
+    /// How it takes calls between computers, where it does (see
+    /// [`CallConfig`]); a change to it takes effect in place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallConfig>,
     /// Its streams, in order; one output and one input, each with its own
     /// virtual audio device, when there are none.
     #[serde(rename = "stream", skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<StreamConfig>,
+}
+
+/// How an entity takes calls between computers, written
+/// `call = { name = "...", wake = "dbus:<bus name>" }`: it answers a
+/// controller's Probe with `name` and whether the app is open, and for
+/// each new call that rings asks the app owning the bus name for its
+/// "avb-call" action with the call (see `atdecc::call`). Off when left
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallConfig {
+    /// The name callers see: at most 64 octets of UTF-8, with no control
+    /// characters.
+    pub name: String,
+    /// The app that shows calls, `"dbus:<bus name>"`, as a stream's
+    /// `wake` names one; a unit can't be given the call.
+    pub wake: String,
 }
 
 /// An endpoint as files have it: an entity of any streams, or triib
@@ -643,6 +663,8 @@ struct EndpointEntry {
     #[serde(default)]
     model: Option<String>,
     name: String,
+    #[serde(default)]
+    call: Option<CallConfig>,
     #[serde(default = "eight")]
     channels: u16,
     #[serde(default)]
@@ -701,6 +723,7 @@ impl From<EndpointEntry> for EndpointConfig {
             is_default: entry.is_default,
             model: entry.model,
             name: entry.name,
+            call: entry.call,
             streams,
         }
     }
@@ -742,6 +765,7 @@ impl EndpointConfig {
             is_default: false,
             model: None,
             name: name.into(),
+            call: None,
             streams: vec![
                 StreamConfig::new(Direction::Out),
                 StreamConfig::new(Direction::In),
@@ -792,6 +816,7 @@ impl EndpointConfig {
             is_default: true,
             model: Some(DEFAULT_MODEL.into()),
             name: name.into(),
+            call: None,
             streams: vec![
                 stream(Direction::Out, "Playback"),
                 stream(Direction::In, "Listen"),
@@ -815,6 +840,18 @@ impl EndpointConfig {
                 changed = true;
             }
         }
+        changed
+    }
+
+    /// Sets how the entity takes calls: `(name, wake)` as [`CallConfig`]
+    /// takes them, or none, so it takes none. Whether the file changed.
+    pub fn set_call(&mut self, call: Option<(&str, &str)>) -> bool {
+        let wanted = call.map(|(name, wake)| CallConfig {
+            name: name.trim().to_owned(),
+            wake: wake.to_owned(),
+        });
+        let changed = self.call != wanted;
+        self.call = wanted;
         changed
     }
 
@@ -1606,6 +1643,35 @@ mod tests {
         assert_eq!(again, entity, "{text}");
         assert!(entity.set_wake(None));
         assert!(entity.streams.iter().all(|stream| stream.wake.is_none()));
+    }
+
+    /// An entity takes calls as `call` says, written and read again the
+    /// same; setting the same again changes nothing.
+    #[test]
+    fn an_entity_takes_calls_as_the_file_says() {
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        assert!(entity.call.is_none());
+        assert!(entity.set_call(Some((" Studio desk ", "dbus:run.plaa"))));
+        assert!(
+            !entity.set_call(Some(("Studio desk", "dbus:run.plaa"))),
+            "already so"
+        );
+        assert_eq!(
+            entity.call,
+            Some(CallConfig {
+                name: "Studio desk".into(),
+                wake: "dbus:run.plaa".into(),
+            })
+        );
+        let text = toml::to_string(&entity).expect("writes");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        let read = entry(
+            "[[endpoint]]\nname = \"E\"\ncall = { name = \"Pi\", wake = \"dbus:run.plaa\" }\n",
+        );
+        assert_eq!(read.call.map(|call| call.name), Some("Pi".into()));
+        assert!(entity.set_call(None));
+        assert!(entity.call.is_none());
     }
 
     /// A camera listener is the default entity's own video pool stream,

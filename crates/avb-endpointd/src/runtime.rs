@@ -540,6 +540,38 @@ struct Endpoint {
     clock_locked: bool,
     clock_locks: u32,
     clock_unlocks: u32,
+    /// Whether the app that shows its calls is open, as the session bus
+    /// last said, and when the bus was last asked.
+    call_app: crate::wake::AppWatch,
+    call_checked: Option<std::time::Instant>,
+}
+
+/// The least time between two askings of the session bus whether an
+/// entity's call app is open.
+const CALL_APP_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How an entity's `call` has it take calls, if it does: none, said why,
+/// where its name or wake isn't one.
+fn call_settings(config: &EndpointConfig) -> Option<atdecc::entity::CallSettings> {
+    let call = config.call.as_ref()?;
+    if let Err(error) = atdecc::call::check_name(&call.name) {
+        log(format!("{}: takes no calls: {error}", config.name));
+        return None;
+    }
+    if !matches!(
+        crate::wake::Wake::parse(&call.wake),
+        Some(crate::wake::Wake::DBus(_))
+    ) {
+        log(format!(
+            "{}: takes no calls: wake = \"{}\" is no dbus:<bus name>",
+            config.name, call.wake
+        ));
+        return None;
+    }
+    Some(atdecc::entity::CallSettings {
+        name: call.name.clone(),
+        app_open: false,
+    })
 }
 
 /// The PipeWire node name of an entity's stream output or input `index`,
@@ -962,9 +994,11 @@ impl Endpoint {
         let addressed: Vec<(StreamId, MacAddress)> = (0..out_streams.len() as u16)
             .map(|index| (output_stream(mac, instance, index), UNADDRESSED))
             .collect();
+        let mut entity = Entity::new(model, &addressed);
+        entity.set_call(call_settings(&config));
         Endpoint {
             config,
-            entity: Entity::new(model, &addressed),
+            entity,
             generic_model,
             outputs: out_streams.iter().map(|_| OutputState::default()).collect(),
             inputs: in_streams.iter().map(|_| InputState::default()).collect(),
@@ -978,6 +1012,8 @@ impl Endpoint {
             clock_locked: true,
             clock_locks: 1,
             clock_unlocks: 0,
+            call_app: crate::wake::AppWatch::default(),
+            call_checked: None,
         }
     }
 
@@ -1858,8 +1894,10 @@ impl Runtime {
         }
         // An entry as it stands, with its instance written down, so one
         // left implicit compares equal to the same one made explicit.
+        // Calls change in place, so they don't count.
         let settled = |entry: &EndpointConfig, instance: u8| EndpointConfig {
             instance: Some(instance),
+            call: None,
             ..entry.clone()
         };
         let mac = self.mac;
@@ -1967,6 +2005,23 @@ impl Runtime {
         }
         for (endpoint, place) in self.endpoints.iter_mut().zip(goes_on.into_iter().flatten()) {
             endpoint.place = place;
+            let call = &config.endpoints[place].call;
+            if endpoint.config.call != *call {
+                endpoint.config.call = call.clone();
+                let open = endpoint.call_app.get() == crate::wake::AppOpen::Open;
+                let settings =
+                    call_settings(&endpoint.config).map(|settings| atdecc::entity::CallSettings {
+                        app_open: open,
+                        ..settings
+                    });
+                let takes = if settings.is_some() {
+                    "takes"
+                } else {
+                    "takes no"
+                };
+                log(format!("{}: {takes} calls", endpoint.config.name));
+                endpoint.entity.set_call(settings);
+            }
         }
         if self.audio.is_none()
             && started
@@ -3769,6 +3824,9 @@ impl Runtime {
                 while let Some(event) = self.endpoints[index].entity.poll_event() {
                     self.entity_event(index, event);
                 }
+                while let Some(event) = self.endpoints[index].entity.poll_call_event() {
+                    self.call_event(index, event);
+                }
             }
             while let Some(registration) = self.port.msrp.poll_event() {
                 self.registration(registration);
@@ -5098,6 +5156,63 @@ impl Runtime {
             None => log(format!(
                 "{name}: wake = \"{text}\" is neither dbus:<bus name> nor unit:<name>.service"
             )),
+        }
+    }
+
+    /// A call event of endpoint `index`'s entity: a Probe has the session
+    /// bus asked whether the app that shows calls is open, no more than
+    /// every [`CALL_APP_CHECK`], and the next Probe answered so; a new
+    /// call wakes the app with it.
+    fn call_event(&mut self, index: usize, event: atdecc::entity::CallEvent) {
+        let endpoint = &mut self.endpoints[index];
+        let Some(call) = endpoint.config.call.clone() else {
+            return;
+        };
+        let Some(crate::wake::Wake::DBus(bus)) = crate::wake::Wake::parse(&call.wake) else {
+            return;
+        };
+        match event {
+            atdecc::entity::CallEvent::Probed => {
+                let open = endpoint.call_app.get() == crate::wake::AppOpen::Open;
+                if let Some(settings) = endpoint.entity.call().cloned()
+                    && settings.app_open != open
+                {
+                    endpoint.entity.set_call(Some(atdecc::entity::CallSettings {
+                        app_open: open,
+                        ..settings
+                    }));
+                }
+                let now = std::time::Instant::now();
+                if endpoint
+                    .call_checked
+                    .is_none_or(|at| now.duration_since(at) >= CALL_APP_CHECK)
+                {
+                    endpoint.call_checked = Some(now);
+                    endpoint.call_app.check(&bus);
+                }
+            }
+            atdecc::entity::CallEvent::Ring {
+                controller,
+                source,
+                call_id,
+                name,
+            } => {
+                let entity = endpoint.config.name.clone();
+                let parameter = crate::wake::call_parameter(
+                    &self.interface,
+                    controller.0,
+                    call_id,
+                    source.0,
+                    &name,
+                );
+                log(format!(
+                    "{entity}: call {call_id:016x} rings from {name:?}, controller {:016x}; waking {}",
+                    controller.0, call.wake
+                ));
+                self.waker
+                    .ring(&bus, &parameter, format!("{entity}: {}", call.wake));
+            }
+            _ => {}
         }
     }
 

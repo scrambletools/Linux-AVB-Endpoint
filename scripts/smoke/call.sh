@@ -1,0 +1,140 @@
+#!/bin/sh
+# Smoke test, no root needed: an entity taking calls. In a user and
+# network namespace, a daemon on one end of a veth pair with an entity
+# whose `call` names it and the app to wake, and a caller's controller on
+# the other end (examples/call_ring). The caller probes until the entity
+# answers with its name, then until it says its app is open, as a stub
+# busctl says the bus name has an owner; rings it, rings the same call
+# again, rings a new call at once, sends Ringing and rings with a bad
+# name, checking each answer. The script checks the ring woke the app
+# once, asking for its "avb-call" action with the call. Then `call` is
+# taken out of the file, and the caller probes until the entity says it
+# takes no calls, the entity going on.
+#
+#   scripts/smoke/call.sh [target folder]
+#
+# Needs unshare and ip. Build first, with
+# `cargo build -p avb-endpointd --features daemon --bin avb-endpointd
+# --examples`.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+
+if [ "${1:-}" != "--inside" ]; then
+    target=$(cd "${1:-$root/target/debug}" && pwd)
+    unshare -rnm sh "$0" --inside "$target"
+    exit $?
+fi
+
+target=$2
+bin=$target/avb-endpointd
+mount -t tmpfs tmpfs /mnt
+work=/mnt
+mkdir -p "$work/stub" "$work/data/avb-endpointd/models" "$work/config/avb-endpointd" "$work/run"
+chmod 700 "$work/run"
+# busctl says what it was asked, and that the app's bus name has an
+# owner. Anything else fails, as RealtimeKit, which avb-stream asks
+# through it, would raise a stream thread over the computer's own audio.
+cat >"$work/stub/busctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>$work/busctl.log
+case "\$*" in
+*NameHasOwner*) echo "b true" ;;
+*ActivateAction*) ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$work/stub/busctl"
+cp "$root"/packaging/linux/models/* "$work/data/avb-endpointd/models/"
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run/gptpd
+ip link add v0 type veth peer name v1
+ip link set v0 up && ip link set v1 up
+export XDG_CONFIG_HOME=$work/config XDG_RUNTIME_DIR=$work/run XDG_DATA_HOME=$work/data
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+export PATH=$work/stub:$PATH
+
+# Entity IDs as the daemon makes them: the address with ff and the
+# instance between its halves.
+entity() {
+    awk -F: -v instance="$2" '{ printf "0x%s%s%sff%02x%s%s%s\n", $1, $2, $3, instance, $4, $5, $6 }' \
+        "/sys/class/net/$1/address"
+}
+callee=$(entity v1 1)
+controller=$(entity v0 252)
+caller_mac=$(tr -d ':' </sys/class/net/v0/address)
+config=$work/config/avb-endpointd/v1.toml
+
+cat >"$config" <<EOF
+destinations = "pinned"
+
+[[endpoint]]
+instance = 1
+model = "avb-endpointd"
+name = "Callee"
+call = { name = "Smoke desk", wake = "dbus:run.plaa" }
+EOF
+
+"$target/examples/fake_gptpd" /run/gptpd v1 &
+gptpd=$!
+"$bin" --interface v1 >"$work/v1.log" 2>&1 &
+daemon=$!
+
+"$target/examples/call_ring" v0 "$callee" "$controller" ring "Smoke desk" >"$work/check.log" 2>&1
+failed=$?
+
+# The ring woke the app, once, with the call.
+parameter="v1:${controller#0x}:5a5a000000000001:$caller_mac:Smoke caller: one"
+woke=$(grep -c -F -- "ActivateAction sava{sv} avb-call 1 s $parameter 0" "$work/busctl.log")
+if [ "$woke" != 1 ]; then
+    echo "FAIL: the ring did not ask for avb-call once with \"$parameter\":"
+    cat "$work/busctl.log"
+    failed=1
+fi
+if [ "$(grep -c -F "avb-call" "$work/busctl.log")" != 1 ]; then
+    echo "FAIL: more than one call woke the app:"
+    grep -F "avb-call" "$work/busctl.log"
+    failed=1
+fi
+if ! grep -q -- '^--user --timeout=5 -- call run.plaa /run/plaa ' "$work/busctl.log"; then
+    echo "FAIL: busctl's options did not end before the call"
+    failed=1
+fi
+if ! grep -qF "Callee: call 5a5a000000000001 rings from \"Smoke caller: one\"" "$work/v1.log"; then
+    echo "FAIL: v1's log does not say the call rang"
+    failed=1
+fi
+
+# Calls off, in place.
+if [ "$failed" -eq 0 ]; then
+    # As the daemon writes the file back, `call` is a table of its own;
+    # as written above, a line. Either goes, the file replaced whole.
+    awk '/^call = /{next} /^\[endpoint\.call\]/{skip=1; next} skip && /^(\[|$)/{skip=0} !skip' \
+        "$config" >"$config.new" && mv "$config.new" "$config"
+    if grep -qE '^(call = |\[endpoint\.call\])' "$config"; then
+        echo "FAIL: call is still in the file:"
+        cat "$config"
+        failed=1
+    fi
+    "$target/examples/call_ring" v0 "$callee" "$controller" off >>"$work/check.log" 2>&1 || failed=1
+    if ! grep -qF "Callee: takes no calls" "$work/v1.log"; then
+        echo "FAIL: v1's log does not say the entity takes no calls"
+        failed=1
+    fi
+fi
+
+kill "$daemon"
+wait "$daemon"
+kill "$gptpd"
+cat "$work/check.log"
+if [ "$failed" -ne 0 ]; then
+    echo "== v1"
+    cat "$work/v1.log"
+    echo "== $config"
+    cat "$config"
+    exit 1
+fi
+echo "== v1's log"
+grep -E 'call' "$work/v1.log"
+echo "ok: an entity took calls: it answered Probe and Ring, woke its app once with the call,"
+echo "ok: and took none once the file said so"

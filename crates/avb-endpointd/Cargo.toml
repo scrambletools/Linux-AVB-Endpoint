@@ -71,6 +71,10 @@ required-features = ["daemon"]
 [[example]]
 name = "dump_mux"
 
+[[example]]
+name = "call_ring"
+required-features = ["daemon"]
+
 # For an app's tests: a simulated room, and the least of an app.
 [[example]]
 name = "ring_room"

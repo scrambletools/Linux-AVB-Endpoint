@@ -14,11 +14,17 @@
 //! - **A unit:** `systemctl --user start` of it, for an app with no D-Bus
 //!   activation.
 //!
-//! Nothing in the setting reaches a shell: each is checked to be a bus
-//! name or a unit name, and passed as one argument.
+//! A call that rings an entity taking calls wakes its app the same way,
+//! asking for its "avb-call" action with the call as the action's one
+//! string (see [`call_parameter`]).
+//!
+//! Nothing in the setting, or from the network, reaches a shell: each is
+//! checked to be a bus name or a unit name, and passed as one argument
+//! after busctl's options have ended.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +33,9 @@ pub const COOLDOWN: Duration = Duration::from_secs(10);
 
 /// The action a woken app is asked for.
 pub const ACTION: &str = "avb-connected";
+
+/// The action an app is asked for as a call rings, with the call.
+pub const CALL_ACTION: &str = "avb-call";
 
 /// What an input wakes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,27 +63,120 @@ impl Wake {
     pub fn command(&self) -> (&'static str, Vec<String>) {
         let strings = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect();
         match self {
-            Wake::DBus(name) => (
-                "busctl",
-                strings(&[
-                    "--user",
-                    "--timeout=5",
-                    "call",
-                    name,
-                    &object_path(name),
-                    "org.freedesktop.Application",
-                    "ActivateAction",
-                    "sava{sv}",
-                    ACTION,
-                    "0",
-                    "0",
-                ]),
-            ),
+            Wake::DBus(name) => ("busctl", activate(name, ACTION, None)),
             Wake::Unit(unit) => (
                 "systemctl",
                 strings(&["--user", "start", "--no-block", unit]),
             ),
         }
+    }
+}
+
+/// busctl's arguments asking the app owning `name` for `action`, with
+/// `parameter` as its one string where given. `--` ends the options, so
+/// no argument after it is taken for one.
+fn activate(name: &str, action: &str, parameter: Option<&str>) -> Vec<String> {
+    let mut args = [
+        "--user",
+        "--timeout=5",
+        "--",
+        "call",
+        name,
+        &object_path(name),
+        "org.freedesktop.Application",
+        "ActivateAction",
+        "sava{sv}",
+        action,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    match parameter {
+        Some(parameter) => args.extend(["1".into(), "s".into(), parameter.to_owned()]),
+        None => args.push("0".into()),
+    }
+    args.push("0".into());
+    args
+}
+
+/// The string an app's "avb-call" action is given as a call rings:
+/// `<interface>:<controller>:<call_id>:<MAC>:<name>`, the caller's
+/// controller entity ID and the call's ID each 16 hex digits, the MAC its
+/// frames came from 12, and the caller's name last, which may hold `:`
+/// as an interface name may not.
+pub fn call_parameter(
+    interface: &str,
+    controller: u64,
+    call_id: u64,
+    source: [u8; 6],
+    name: &str,
+) -> String {
+    let mac: String = source.iter().map(|octet| format!("{octet:02x}")).collect();
+    format!("{interface}:{controller:016x}:{call_id:016x}:{mac}:{name}")
+}
+
+/// Whether an app shows calls at once: unknown until asked, or whether
+/// its bus name has an owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppOpen {
+    Unknown,
+    Closed,
+    Open,
+}
+
+/// Where an app's [`AppOpen`] is kept, as a thread finds it out.
+#[derive(Debug, Clone)]
+pub struct AppWatch(Arc<AtomicU8>);
+
+impl Default for AppWatch {
+    fn default() -> Self {
+        AppWatch(Arc::new(AtomicU8::new(AppOpen::Unknown as u8)))
+    }
+}
+
+impl AppWatch {
+    pub fn get(&self) -> AppOpen {
+        match self.0.load(Ordering::Relaxed) {
+            x if x == AppOpen::Open as u8 => AppOpen::Open,
+            x if x == AppOpen::Closed as u8 => AppOpen::Closed,
+            _ => AppOpen::Unknown,
+        }
+    }
+
+    /// Asks the session bus on a thread of its own whether `name` has an
+    /// owner, keeping the answer; unknown where the bus doesn't say.
+    pub fn check(&self, name: &str) {
+        let kept = self.0.clone();
+        let args = [
+            "--user",
+            "--timeout=2",
+            "--",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            name,
+        ]
+        .map(str::to_owned);
+        let _ = std::thread::Builder::new()
+            .name("app-open".into())
+            .spawn(move || {
+                let answer = Command::new("busctl")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+                let open = match answer.as_deref() {
+                    Some("b true") => AppOpen::Open,
+                    Some("b false") => AppOpen::Closed,
+                    _ => AppOpen::Unknown,
+                };
+                kept.store(open as u8, Ordering::Relaxed);
+            });
     }
 }
 
@@ -141,12 +243,24 @@ impl Waker {
 
     /// Wakes `wake` on a thread of its own, which only says a failure.
     pub fn wake(&self, wake: Wake, said: String) {
+        let (program, args) = wake.command();
+        self.run(wake, program, args, said);
+    }
+
+    /// Asks the app owning the bus name `name` for its "avb-call" action
+    /// with `parameter`, on a thread of its own, which only says a
+    /// failure.
+    pub fn ring(&self, name: &str, parameter: &str, said: String) {
+        let args = activate(name, CALL_ACTION, Some(parameter));
+        self.run(Wake::DBus(name.to_owned()), "busctl", args, said);
+    }
+
+    fn run(&self, wake: Wake, program: &'static str, args: Vec<String>, said: String) {
         let failing = self.failing.clone();
         let unspawned = said.clone();
         let spawned = std::thread::Builder::new()
             .name("wake".into())
             .spawn(move || {
-                let (program, args) = wake.command();
                 let result = Command::new(program)
                     .args(&args)
                     .stdin(Stdio::null())
@@ -232,6 +346,7 @@ mod tests {
             [
                 "--user",
                 "--timeout=5",
+                "--",
                 "call",
                 "run.plaa",
                 "/run/plaa",
@@ -246,6 +361,40 @@ mod tests {
         let (program, args) = Wake::Unit("plaa.service".into()).command();
         assert_eq!(program, "systemctl");
         assert_eq!(args, ["--user", "start", "--no-block", "plaa.service"]);
+    }
+
+    #[test]
+    fn a_ring_passes_the_call_as_the_actions_one_string() {
+        let parameter = call_parameter(
+            "enp5s0",
+            0x2ccf_67ff_fe00_01fc,
+            0x0123_4567_89ab_cdef,
+            [0x2c, 0xcf, 0x67, 0x00, 0x00, 0x01],
+            "Kitchen: Pi",
+        );
+        assert_eq!(
+            parameter,
+            "enp5s0:2ccf67fffe0001fc:0123456789abcdef:2ccf67000001:Kitchen: Pi"
+        );
+        assert_eq!(
+            activate("run.plaa", CALL_ACTION, Some("-x:y")),
+            [
+                "--user",
+                "--timeout=5",
+                "--",
+                "call",
+                "run.plaa",
+                "/run/plaa",
+                "org.freedesktop.Application",
+                "ActivateAction",
+                "sava{sv}",
+                "avb-call",
+                "1",
+                "s",
+                "-x:y",
+                "0"
+            ]
+        );
     }
 
     #[test]

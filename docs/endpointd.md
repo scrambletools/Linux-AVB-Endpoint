@@ -762,6 +762,54 @@ wake = "dbus:run.plaa"     # or "unit:<name>.service"
   `wake` for a daemon that knows it: an older one reads the file without
   it, and drops it when it writes the file back.
 
+## Calls
+
+An entity can take calls between computers for an app that shows them,
+answering for it while the app is closed (plaa's video calls, stage 1,
+John 2026-12-04). Off by default.
+
+```toml
+[[endpoint]]
+default = true
+name = "studio"
+call = { name = "Studio desk", wake = "dbus:run.plaa" }
+```
+
+- **The messages:** AECP vendor unique, under Scramble Tools' MA-S with
+  protocol ID `8C-1F-64-36-C0-CA`, as `atdecc::call` encodes them: a u16
+  message (bit 15 `u`, always 0), a u16 version (1), a u64 `call_id`,
+  then the message's own fields. Probe 1, Ring 2, Ringing 3, Accept 4,
+  Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9.
+- **What the entity answers:** Probe and Ring, which go to the callee's
+  entity, within the 240 ms ATDECC gives a command. The rest of a call
+  goes between the two apps' controllers, and gets NOT_IMPLEMENTED here,
+  as does everything while `call` is left out.
+- **Probe:** SUCCESS with flags (bit 0 takes calls, bit 1 the app is
+  open), then the name: a length octet and at most 64 octets of UTF-8.
+  Whether the app is open is whether its bus name has an owner on the
+  session bus, asked as Probes come and no more than every 2 s, so a
+  Probe answers what the bus said last; 0 until it first says.
+- **Ring:** SUCCESS at once for a new call, which asks the app owning
+  the bus name, started by the bus where it isn't running, for its
+  "avb-call" action with one string,
+  `<interface>:<controller>:<call_id>:<MAC>:<name>`: the caller's
+  controller entity ID and the call's ID in 16 hex digits each, the MAC
+  its frames came from in 12, then the caller's name, which may hold `:`.
+  The journal says each.
+- **Limits:** a Ring sent again within 30 s, as when its response was
+  lost, gets SUCCESS and wakes nothing more. A new call sooner than 2 s
+  after the same caller's last, or 1 s after anyone's, gets NO_RESOURCES,
+  as a controller's entity ID is whatever it says. A Ring whose name is
+  over 64 octets, not UTF-8 or holds a control character gets
+  BAD_ARGUMENTS, as does version 0.
+- **Checked:** a `name` over 64 octets or with a control character, or a
+  `wake` that is no `dbus:<bus name>`, takes no calls, and the journal
+  says so; a unit can't be given the call. busctl gets the call as one
+  argument after `--`, never through a shell.
+- **Who sets it:** `EndpointConfig::set_call(Some((name, wake)))`, or
+  `None` to stop; the daemon takes a change in place, the entity going
+  on. The status's `features` lists `call` for a daemon that knows it.
+
 ## plaa on the daemon
 
 On Linux, plaa is a media app like any other: it has no entity of its
