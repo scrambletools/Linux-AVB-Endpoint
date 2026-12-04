@@ -1017,6 +1017,31 @@ impl Endpoint {
         }
     }
 
+    /// Mutes or unmutes its outputs as `wanted`, its configured streams
+    /// as the file now has them, says: in place, each running talker
+    /// sending silence or its source again from its next frame.
+    fn set_muted(&mut self, wanted: &[StreamConfig]) {
+        for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
+            let Some(held) = self.streams.get_mut(at) else {
+                continue;
+            };
+            if held.muted == wanted.muted || held.direction != Direction::Out {
+                continue;
+            }
+            held.muted = wanted.muted;
+            if let Some(kept) = self.config.streams.get_mut(at) {
+                kept.muted = wanted.muted;
+            }
+            let said = if wanted.muted { "muted" } else { "unmuted" };
+            log(format!("{} {}: {said}", self.config.name, held.name));
+            if let Some(out) = self.out_streams.iter().position(|&place| place == at)
+                && let Some(talker) = &self.outputs[out].talker
+            {
+                talker.set_muted(wanted.muted);
+            }
+        }
+    }
+
     /// Its output index of pool talker `pool`, counted from 0.
     fn pool_output(&self, pool: u16) -> Option<u16> {
         self.out_streams
@@ -1894,10 +1919,19 @@ impl Runtime {
         }
         // An entry as it stands, with its instance written down, so one
         // left implicit compares equal to the same one made explicit.
-        // Calls change in place, so they don't count.
+        // Calls' names and wakes, and outputs muted, change in place, so
+        // they don't count.
         let settled = |entry: &EndpointConfig, instance: u8| EndpointConfig {
             instance: Some(instance),
             call: None,
+            streams: entry
+                .streams
+                .iter()
+                .map(|stream| StreamConfig {
+                    muted: false,
+                    ..stream.clone()
+                })
+                .collect(),
             ..entry.clone()
         };
         let mac = self.mac;
@@ -2022,6 +2056,8 @@ impl Runtime {
                 log(format!("{}: {takes} calls", endpoint.config.name));
                 endpoint.entity.set_call(settings);
             }
+            let wanted = config.endpoints[place].stream_configs();
+            endpoint.set_muted(&wanted);
         }
         if self.audio.is_none()
             && started
@@ -4743,6 +4779,7 @@ impl Runtime {
         });
         match started {
             Ok(talker) => {
+                talker.set_muted(self.endpoints[out.0].out_config(out.1).muted);
                 let output = self.output_mut(out);
                 output.talker = Some(talker);
                 output.tones = tones;
@@ -7060,6 +7097,8 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             StreamStatus {
                 talker,
                 dump,
+                call: stream.call,
+                muted: stream.muted && stream.direction == Direction::Out,
                 direction: stream.direction,
                 clock: stream.clock,
                 video: stream.video,
@@ -7555,6 +7594,38 @@ mod tests {
         };
         let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
         Endpoint::new(config, 4, mac, "enp2s0", ClockIdentity(1), (0, 0))
+    }
+
+    /// Muting a call output changes its stream and the configuration it
+    /// keeps in place, and nothing else; the status says so.
+    #[test]
+    fn a_call_output_is_muted_in_place() {
+        let streams = vec![
+            stream(Direction::Out, 2),
+            StreamConfig::call_stream(Direction::Out),
+            StreamConfig::call_stream(Direction::In),
+        ];
+        let mut endpoint = endpoint(streams.clone());
+        let mut wanted = streams;
+        wanted[1].muted = true;
+        // An input's muted means nothing.
+        wanted[2].muted = true;
+        endpoint.set_muted(&wanted);
+        let muted: Vec<bool> = endpoint.streams[..3]
+            .iter()
+            .map(|stream| stream.muted)
+            .collect();
+        assert_eq!(muted, [false, true, false]);
+        assert!(endpoint.config.streams[1].muted);
+        let statuses = stream_statuses(&endpoint, None);
+        let said: Vec<(bool, bool)> = statuses[..3]
+            .iter()
+            .map(|status| (status.call, status.muted))
+            .collect();
+        assert_eq!(said, [(false, false), (true, true), (true, false)]);
+        wanted[1].muted = false;
+        endpoint.set_muted(&wanted);
+        assert!(!endpoint.streams[1].muted && !endpoint.config.streams[1].muted);
     }
 
     fn stream(direction: Direction, channels: u16) -> StreamConfig {

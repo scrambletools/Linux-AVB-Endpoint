@@ -360,6 +360,16 @@ pub struct StreamConfig {
     /// out. 512 when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dump_limit_mb: Option<u32>,
+    /// One of the computer's call streams, "Call" out and in, which
+    /// [`EndpointConfig::set_call`] adds and takes away, so it is found
+    /// whatever its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call: bool,
+    /// For an output, silence in its stream while on, the stream going on
+    /// bound and reserved as it was; a change takes effect in place. Off
+    /// when left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -391,6 +401,21 @@ impl StreamConfig {
             dump: None,
             dump_raw: false,
             dump_limit_mb: None,
+            call: false,
+            muted: false,
+        }
+    }
+
+    /// A call stream of `direction`, "Call": two channels at 48 kHz, class
+    /// A, from the default capture device or to the default playback
+    /// device, which it holds only while its stream runs.
+    pub fn call_stream(direction: Direction) -> Self {
+        StreamConfig {
+            name: "Call".into(),
+            channels: 2,
+            audio: Some("default".into()),
+            call: true,
+            ..StreamConfig::new(direction)
         }
     }
 
@@ -844,14 +869,55 @@ impl EndpointConfig {
     }
 
     /// Sets how the entity takes calls: `(name, wake)` as [`CallConfig`]
-    /// takes them, or none, so it takes none. Whether the file changed.
+    /// takes them, with a call stream each way after its streams where it
+    /// has none ([`StreamConfig::call_stream`]); or none, so it takes none,
+    /// and its call streams go. Whether the file changed. A change of name
+    /// or wake alone takes effect in place; adding or taking away the
+    /// streams changes the entity's model, its other streams keeping their
+    /// places, so controllers' bindings to them carry over.
     pub fn set_call(&mut self, call: Option<(&str, &str)>) -> bool {
         let wanted = call.map(|(name, wake)| CallConfig {
             name: name.trim().to_owned(),
             wake: wake.to_owned(),
         });
-        let changed = self.call != wanted;
+        let mut changed = self.call != wanted;
         self.call = wanted;
+        if self.call.is_some() {
+            for direction in [Direction::Out, Direction::In] {
+                let has = self
+                    .streams
+                    .iter()
+                    .any(|stream| stream.call && stream.direction == direction);
+                if !has {
+                    // An entity that lists none has a stream each way: they
+                    // are written down first, keeping their places.
+                    if self.streams.is_empty() {
+                        self.streams = self.stream_configs();
+                    }
+                    self.streams.push(StreamConfig::call_stream(direction));
+                    changed = true;
+                }
+            }
+        } else {
+            let before = self.streams.len();
+            self.streams.retain(|stream| !stream.call);
+            changed |= self.streams.len() != before;
+        }
+        changed
+    }
+
+    /// Sends silence on the entity's call output while `muted`, or its
+    /// microphone again: in place, the stream going on bound and reserved.
+    /// Whether the file changed; nothing changes where it has no call
+    /// output.
+    pub fn set_call_muted(&mut self, muted: bool) -> bool {
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if stream.call && stream.direction == Direction::Out && stream.muted != muted {
+                stream.muted = muted;
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -1663,15 +1729,73 @@ mod tests {
                 wake: "dbus:run.plaa".into(),
             })
         );
+        // A call stream each way, after Playback and Listen.
+        let streams: Vec<(&str, Direction, bool, Option<&str>)> = entity
+            .streams
+            .iter()
+            .map(|stream| {
+                let audio = stream.audio.as_deref();
+                (stream.name.as_str(), stream.direction, stream.call, audio)
+            })
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                ("Playback", Direction::Out, false, Some(VIRTUAL)),
+                ("Listen", Direction::In, false, Some(VIRTUAL)),
+                ("Call", Direction::Out, true, Some("default")),
+                ("Call", Direction::In, true, Some("default")),
+            ]
+        );
+        assert!(
+            entity.streams[2..]
+                .iter()
+                .all(|stream| stream.channels == 2)
+        );
+        // Muting is the call output's alone, and in the file.
+        assert!(entity.set_call_muted(true));
+        assert!(!entity.set_call_muted(true), "already so");
+        let muted: Vec<bool> = entity.streams.iter().map(|stream| stream.muted).collect();
+        assert_eq!(muted, [false, false, true, false]);
         let text = toml::to_string(&entity).expect("writes");
         let again: EndpointConfig = toml::from_str(&text).expect("reads");
         assert_eq!(again, entity, "{text}");
+        assert!(entity.set_call_muted(false));
         let read = entry(
             "[[endpoint]]\nname = \"E\"\ncall = { name = \"Pi\", wake = \"dbus:run.plaa\" }\n",
         );
         assert_eq!(read.call.map(|call| call.name), Some("Pi".into()));
+        // A new name keeps the streams as they are.
+        assert!(entity.set_call(Some(("Desk", "dbus:run.plaa"))));
+        assert_eq!(entity.streams.len(), 4);
         assert!(entity.set_call(None));
         assert!(entity.call.is_none());
+        let names: Vec<&str> = entity
+            .streams
+            .iter()
+            .map(|stream| stream.name.as_str())
+            .collect();
+        assert_eq!(names, ["Playback", "Listen"]);
+        // An entity listing no streams keeps its stream each way.
+        let mut bare = EndpointConfig {
+            streams: Vec::new(),
+            ..EndpointConfig::new("Bare", Some(3))
+        };
+        assert!(bare.set_call(Some(("Bare", "dbus:run.plaa"))));
+        let ways: Vec<(Direction, bool)> = bare
+            .streams
+            .iter()
+            .map(|stream| (stream.direction, stream.call))
+            .collect();
+        assert_eq!(
+            ways,
+            [
+                (Direction::Out, false),
+                (Direction::In, false),
+                (Direction::Out, true),
+                (Direction::In, true)
+            ]
+        );
     }
 
     /// A camera listener is the default entity's own video pool stream,

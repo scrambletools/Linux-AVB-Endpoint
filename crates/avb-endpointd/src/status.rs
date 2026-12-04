@@ -387,6 +387,12 @@ pub struct StreamStatus {
     /// For a video input with a `dump`, the file it writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dump: Option<DumpStatus>,
+    /// One of the computer's call streams (`call` in the file).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call: bool,
+    /// An output sending silence (`muted` in the file).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 impl Default for StreamStatus {
@@ -402,6 +408,8 @@ impl Default for StreamStatus {
             blocked: None,
             talker: None,
             dump: None,
+            call: false,
+            muted: false,
         }
     }
 }

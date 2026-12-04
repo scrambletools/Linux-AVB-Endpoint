@@ -7,9 +7,11 @@
 # busctl says the bus name has an owner; rings it, rings the same call
 # again, rings a new call at once, sends Ringing and rings with a bad
 # name, checking each answer. The script checks the ring woke the app
-# once, asking for its "avb-call" action with the call. Then `call` is
-# taken out of the file, and the caller probes until the entity says it
-# takes no calls, the entity going on.
+# once, asking for its "avb-call" action with the call. Then the entity's
+# call output, one of the "Call" streams set_call writes, is muted in the
+# file, which the daemon takes in place, the entity going on; then `call`
+# is taken out of the file, and the caller probes until the entity says
+# it takes no calls.
 #
 #   scripts/smoke/call.sh [target folder]
 #
@@ -73,6 +75,20 @@ instance = 1
 model = "avb-endpointd"
 name = "Callee"
 call = { name = "Smoke desk", wake = "dbus:run.plaa" }
+
+[[endpoint.stream]]
+direction = "out"
+name = "Call"
+channels = 2
+audio = "default"
+call = true
+
+[[endpoint.stream]]
+direction = "in"
+name = "Call"
+channels = 2
+audio = "default"
+call = true
 EOF
 
 "$target/examples/fake_gptpd" /run/gptpd v1 &
@@ -105,13 +121,42 @@ if ! grep -qF "Callee: call 5a5a000000000001 rings from \"Smoke caller: one\"" "
     failed=1
 fi
 
+# The call output muted in place: the daemon says so, the status shows
+# it, and the entity goes on rather than starting again.
+if [ "$failed" -eq 0 ]; then
+    python3 -I "$here/mute-call.py" "$config"
+    for i in $(seq 1 20); do
+        grep -qF "Callee Call: muted" "$work/v1.log" && break
+        sleep 0.25
+    done
+    if ! grep -qF "Callee Call: muted" "$work/v1.log"; then
+        echo "FAIL: v1's log does not say the call output is muted"
+        failed=1
+    fi
+    # The status is written every 2 s.
+    for i in $(seq 1 20); do
+        grep -q '^muted = true' "$work/run/avb-endpointd/v1.toml" 2>/dev/null && break
+        sleep 0.25
+    done
+    if ! grep -q '^muted = true' "$work/run/avb-endpointd/v1.toml" 2>/dev/null; then
+        echo "FAIL: v1's status does not show the call output muted"
+        failed=1
+    fi
+    if [ "$(grep -c "entity Callee as" "$work/v1.log")" != 1 ]; then
+        echo "FAIL: muting started the entity again:"
+        grep "entity Callee as" "$work/v1.log"
+        failed=1
+    fi
+fi
+
 # Calls off, in place.
 if [ "$failed" -eq 0 ]; then
     # As the daemon writes the file back, `call` is a table of its own;
-    # as written above, a line. Either goes, the file replaced whole.
-    awk '/^call = /{next} /^\[endpoint\.call\]/{skip=1; next} skip && /^(\[|$)/{skip=0} !skip' \
+    # as written above, an inline one. Either goes, the file replaced
+    # whole; the call streams' own `call = true` stay.
+    awk '/^call = \{/{next} /^\[endpoint\.call\]/{skip=1; next} skip && /^(\[|$)/{skip=0} !skip' \
         "$config" >"$config.new" && mv "$config.new" "$config"
-    if grep -qE '^(call = |\[endpoint\.call\])' "$config"; then
+    if grep -qE '^(call = \{|\[endpoint\.call\])' "$config"; then
         echo "FAIL: call is still in the file:"
         cat "$config"
         failed=1
@@ -137,4 +182,4 @@ fi
 echo "== v1's log"
 grep -E 'call' "$work/v1.log"
 echo "ok: an entity took calls: it answered Probe and Ring, woke its app once with the call,"
-echo "ok: and took none once the file said so"
+echo "ok: muted its call output in place, and took none once the file said so"

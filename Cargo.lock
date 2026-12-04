@@ -52,7 +52,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 [[package]]
 name = "atdecc"
 version = "0.3.1"
-source = "git+https://github.com/scrambletools/avb?rev=1174a320907e93af31cfefe3176dcd7ef1c00e3d#1174a320907e93af31cfefe3176dcd7ef1c00e3d"
+source = "git+https://github.com/scrambletools/avb?rev=9d4f49f8350a4d145e971c9c1012deb20c1ad2d2#9d4f49f8350a4d145e971c9c1012deb20c1ad2d2"
 dependencies = [
  "avb-mrp",
  "avb-net",
@@ -86,7 +86,7 @@ dependencies = [
 [[package]]
 name = "avb-mrp"
 version = "0.1.7"
-source = "git+https://github.com/scrambletools/avb?rev=1174a320907e93af31cfefe3176dcd7ef1c00e3d#1174a320907e93af31cfefe3176dcd7ef1c00e3d"
+source = "git+https://github.com/scrambletools/avb?rev=9d4f49f8350a4d145e971c9c1012deb20c1ad2d2#9d4f49f8350a4d145e971c9c1012deb20c1ad2d2"
 dependencies = [
  "avb-net",
 ]
@@ -94,7 +94,7 @@ dependencies = [
 [[package]]
 name = "avb-net"
 version = "0.1.6"
-source = "git+https://github.com/scrambletools/avb?rev=1174a320907e93af31cfefe3176dcd7ef1c00e3d#1174a320907e93af31cfefe3176dcd7ef1c00e3d"
+source = "git+https://github.com/scrambletools/avb?rev=9d4f49f8350a4d145e971c9c1012deb20c1ad2d2#9d4f49f8350a4d145e971c9c1012deb20c1ad2d2"
 dependencies = [
  "libc",
  "raw-ether",
@@ -118,7 +118,7 @@ dependencies = [
 [[package]]
 name = "avb-stream"
 version = "0.5.0"
-source = "git+https://github.com/scrambletools/avb?rev=1174a320907e93af31cfefe3176dcd7ef1c00e3d#1174a320907e93af31cfefe3176dcd7ef1c00e3d"
+source = "git+https://github.com/scrambletools/avb?rev=9d4f49f8350a4d145e971c9c1012deb20c1ad2d2#9d4f49f8350a4d145e971c9c1012deb20c1ad2d2"
 dependencies = [
  "atdecc",
  "avb-mrp",

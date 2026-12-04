@@ -765,21 +765,41 @@ wake = "dbus:run.plaa"     # or "unit:<name>.service"
 ## Calls
 
 An entity can take calls between computers for an app that shows them,
-answering for it while the app is closed (plaa's video calls, stage 1,
-John 2026-12-04). Off by default.
+answering for it while the app is closed, and carry a call's sound on
+streams of its own (plaa's video calls, stages 1 and 2, John
+2026-12-04). Off by default.
 
 ```toml
 [[endpoint]]
 default = true
 name = "studio"
 call = { name = "Studio desk", wake = "dbus:run.plaa" }
+
+[[endpoint.stream]]        # set_call adds these two after the entity's streams
+direction = "out"
+name = "Call"
+channels = 2
+audio = "default"          # the default capture device, the microphone
+call = true                # muted = true sends silence, in place
+
+[[endpoint.stream]]
+direction = "in"
+name = "Call"
+channels = 2
+audio = "default"          # the default playback device
+call = true
 ```
 
 - **The messages:** AECP vendor unique, under Scramble Tools' MA-S with
   protocol ID `8C-1F-64-36-C0-CA`, as `atdecc::call` encodes them: a u16
-  message (bit 15 `u`, always 0), a u16 version (1), a u64 `call_id`,
+  message (bit 15 `u`, always 0), a u16 version (2), a u64 `call_id`,
   then the message's own fields. Probe 1, Ring 2, Ringing 3, Accept 4,
-  Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9.
+  Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9. From version 2 the
+  caller's response to Ringing and the callee's Accept carry its streams
+  (`CallStreams`): its entity, then its video output and its call sound
+  output, each an index and its current format (`0xFFFF` and 0 for
+  none), for the other side to bind its own inputs to. A receiver
+  ignores fields it doesn't know; a version 1 side sends no streams.
 - **What the entity answers:** Probe and Ring, which go to the callee's
   entity, within the 240 ms ATDECC gives a command. The rest of a call
   goes between the two apps' controllers, and gets NOT_IMPLEMENTED here,
@@ -806,9 +826,28 @@ call = { name = "Studio desk", wake = "dbus:run.plaa" }
   `wake` that is no `dbus:<bus name>`, takes no calls, and the journal
   says so; a unit can't be given the call. busctl gets the call as one
   argument after `--`, never through a shell.
+- **The call's sound:** `set_call` gives the entity an output and an
+  input named "Call", marked `call = true`, after its streams where it
+  has none, and `set_call(None)` takes them away. They are apart from
+  Playback and Listen, whose output may feed speakers: two channels at
+  48 kHz, class A, the output from the default capture device and the
+  input to the default playback device, which the daemon runs itself,
+  rate matching included. Neither device is held between calls: the
+  talker opens the microphone as its first listener gets ready and
+  closes it as the last goes, and the input opens the speaker only while
+  it listens. The app binds each side's inputs to the other's outputs
+  and plays no sound itself.
+- **Mute:** `muted = true` on an output, which
+  `EndpointConfig::set_call_muted` sets on the call output, sends silence
+  from its next frame on, the stream staying bound and reserved; the
+  daemon takes it in place, and the journal says "<entity> <stream>:
+  muted" or "unmuted". The talker reads its source all the same, so
+  unmuting is at once.
 - **Who sets it:** `EndpointConfig::set_call(Some((name, wake)))`, or
-  `None` to stop; the daemon takes a change in place, the entity going
-  on. The status's `features` lists `call` for a daemon that knows it.
+  `None` to stop. A change of name or wake takes effect in place; adding
+  or taking away the call streams changes the entity's model, its other
+  streams keeping their places. The status's `features` lists `call`
+  for a daemon that knows it, and each stream says `call` and `muted`.
 
 ## plaa on the daemon
 
