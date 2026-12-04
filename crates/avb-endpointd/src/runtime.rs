@@ -360,6 +360,10 @@ enum Waking {
 struct OutputState {
     /// Its stream in the endpoint's group, while it sends.
     talker: Option<GroupTalker>,
+    /// What keeps its talker from its audio device, while it sends: the
+    /// device not opening as it started, or its stream stopping after, as
+    /// the device going away. It sends silence meanwhile.
+    audio_error: Option<String>,
     /// The virtual audio device apps play into for it, where it has one.
     device: Option<VirtualDevice>,
     /// For a pool talker, the network device whose audio it sends while
@@ -491,6 +495,10 @@ impl Listening {
 struct InputState {
     /// What takes its stream, while it listens.
     listener: Option<Listening>,
+    /// What keeps its listener from its audio device, while it listens:
+    /// the device not opening as it started, or its stream stopping after,
+    /// as the device going away. It plays nowhere meanwhile.
+    audio_error: Option<String>,
     /// The virtual audio device apps record it from, where it has one.
     device: Option<VirtualDevice>,
     /// For a pool listener, the network device it fills while the daemon
@@ -1858,6 +1866,7 @@ impl Runtime {
             let look = self.last_look.elapsed() >= Duration::from_secs(2);
             if look {
                 self.last_look = Clock::now();
+                self.note_audio_errors();
                 self.write_status();
                 self.retry_link();
                 self.release_held();
@@ -3971,6 +3980,42 @@ impl Runtime {
         &mut self.endpoints[input.0].inputs[usize::from(input.1)]
     }
 
+    /// Notes each running stream whose audio device stopped since it
+    /// started, as unplugged, saying so once: the stream goes on, an
+    /// output sending silence and an input playing nowhere, until it
+    /// starts again, and the status says why.
+    fn note_audio_errors(&mut self) {
+        let mut stopped = Vec::new();
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
+            for (at, output) in endpoint.outputs.iter().enumerate() {
+                if output.audio_error.is_none()
+                    && let Some(error) = output.talker.as_ref().and_then(GroupTalker::audio_error)
+                {
+                    stopped.push((false, index, at as u16, error));
+                }
+            }
+            for (at, input) in endpoint.inputs.iter().enumerate() {
+                if input.audio_error.is_none()
+                    && let Some(Listening::Audio(listener)) = &input.listener
+                    && let Some(error) = listener.audio_error()
+                {
+                    stopped.push((true, index, at as u16, error));
+                }
+            }
+        }
+        for (input, index, at, error) in stopped {
+            if input {
+                let name = self.in_name(In(index, at));
+                log(format!("{name}: {error}, playing nowhere"));
+                self.input_mut(In(index, at)).audio_error = Some(error);
+            } else {
+                let name = self.out_name(Out(index, at));
+                log(format!("{name}: {error}, sending silence"));
+                self.output_mut(Out(index, at)).audio_error = Some(error);
+            }
+        }
+    }
+
     /// The name log lines give an output.
     fn out_name(&self, out: Out) -> String {
         self.endpoints[out.0].stream_name(false, out.1)
@@ -4761,6 +4806,7 @@ impl Runtime {
         // An audio device that isn't there, as on another computer than
         // the one its name came from, leaves the stream running silent.
         let followed = endpoint.followed();
+        let mut audio_error = None;
         let started = group.and_then(|group| {
             self.endpoints[out.0].group = Arc::downgrade(&group);
             group.follow(followed);
@@ -4770,6 +4816,7 @@ impl Runtime {
                     return Err(error);
                 }
                 log(format!("{name}: {error}, sending silence"));
+                audio_error = Some(error.to_string());
                 let silent = GroupStream {
                     source: Source::Silence,
                     ..wanted
@@ -4782,6 +4829,7 @@ impl Runtime {
                 talker.set_muted(self.endpoints[out.0].out_config(out.1).muted);
                 let output = self.output_mut(out);
                 output.talker = Some(talker);
+                output.audio_error = audio_error;
                 output.tones = tones;
             }
             Err(error) => log(format!("{name}: could not start the stream: {error}")),
@@ -5049,6 +5097,7 @@ impl Runtime {
         };
         // An audio device that isn't there, as on another computer than
         // the one its name came from, leaves the stream playing nowhere.
+        let mut audio_error = None;
         let started = group.and_then(|group| {
             self.endpoints[input.0].listening = Arc::downgrade(&group);
             let place = usize::from(input.1);
@@ -5057,6 +5106,7 @@ impl Runtime {
                     return Err(error);
                 }
                 log(format!("{name}: {error}, playing nowhere"));
+                audio_error = Some(error.to_string());
                 let discarding = ListenerConfig {
                     sink: Sink::Discard,
                     ..config
@@ -5069,6 +5119,7 @@ impl Runtime {
                 log(format!("{name}: listening to {}", stream.stream_id));
                 let state = self.input_mut(input);
                 state.listener = Some(Listening::Audio(listener));
+                state.audio_error = audio_error;
                 state.listening_to = Some(stream);
                 state.run = analysis.map(|analysis| signal::Run::new(analysis, format));
                 self.wake_app(Waking::Input(input));
@@ -7094,9 +7145,22 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
                 Some(Listening::Dump(dump)) => Some(dump.status()),
                 _ => None,
             });
+            // Only while it runs: one stopped starts again with its device.
+            let audio_error = match (output, input) {
+                (Some(at), _) => endpoint.outputs[at]
+                    .talker
+                    .as_ref()
+                    .and(endpoint.outputs[at].audio_error.clone()),
+                (_, Some(at)) => endpoint.inputs[at]
+                    .listener
+                    .as_ref()
+                    .and(endpoint.inputs[at].audio_error.clone()),
+                _ => None,
+            };
             StreamStatus {
                 talker,
                 dump,
+                audio_error,
                 call: stream.call,
                 muted: stream.muted && stream.direction == Direction::Out,
                 direction: stream.direction,

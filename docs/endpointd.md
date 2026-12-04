@@ -241,7 +241,16 @@ Rules for changing it:
     `blocked` with why: the link unit, no link, gptpd starting, no
     gptpd, gptpd refused, no PTP hardware clock, or no virtual device.
     Another person's daemon holding the interface shows in the unit's
-    state instead, as this person's daemon then doesn't run.
+    state instead, as this person's daemon then doesn't run;
+  - while a stream runs, `audio_error` where its audio device fails it:
+    the device not opening as the stream started, as "default" with no
+    microphone, or its stream stopping after, as a headset unplugged.
+    An output then sends silence and an input plays nowhere until it
+    starts again, and the journal says so once ("<entity> <stream>:
+    <error>, sending silence" or "..., playing nowhere"). The text is
+    the device's own, to show; the stream's direction says whether it
+    is the microphone or the speaker. An underrun or a route PipeWire
+    changed is no error.
 - **Meters:** `$XDG_RUNTIME_DIR/avb-endpointd/<interface>.meters`,
   written every 50 ms while an app touches `<interface>.meters-wanted`,
   as triib's now.
@@ -847,7 +856,9 @@ call = true
   `None` to stop. A change of name or wake takes effect in place; adding
   or taking away the call streams changes the entity's model, its other
   streams keeping their places. The status's `features` lists `call`
-  for a daemon that knows it, and each stream says `call` and `muted`.
+  for a daemon that knows it, and each stream says `call` and `muted`,
+  and `audio_error` while the computer's microphone or speaker fails
+  the call (see Status and meters).
 
 ## plaa on the daemon
 

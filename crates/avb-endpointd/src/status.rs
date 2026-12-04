@@ -380,6 +380,14 @@ pub struct StreamStatus {
     /// What keeps it from streaming or listening, where something does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Blocked>,
+    /// While it streams or listens, what keeps it from its audio device,
+    /// where something does: the device not opening as it started, as
+    /// one without a microphone, or its stream stopping after, as the
+    /// device unplugged. An output sends silence meanwhile and an input
+    /// plays nowhere, until it starts again. The device's own words, to
+    /// show, not to match: its direction says which device it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_error: Option<String>,
     /// For a video output, its stream as the daemon advertises it, for the
     /// app that sends its pictures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +414,7 @@ impl Default for StreamStatus {
             audio: String::new(),
             state: String::new(),
             blocked: None,
+            audio_error: None,
             talker: None,
             dump: None,
             call: false,
