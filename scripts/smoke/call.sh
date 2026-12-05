@@ -9,9 +9,9 @@
 # name, checking each answer. The script checks the ring woke the app
 # once, asking for its "avb-call" action with the call. Then the entity's
 # call output, one of the "Call" streams set_call writes, is muted in the
-# file, which the daemon takes in place, the entity going on; then `call`
-# is taken out of the file, and the caller probes until the entity says
-# it takes no calls.
+# file, and its call input given a least delay, each of which the daemon
+# takes in place, the entity going on; then `call` is taken out of the
+# file, and the caller probes until the entity says it takes no calls.
 #
 #   scripts/smoke/call.sh [target folder]
 #
@@ -149,6 +149,26 @@ if [ "$failed" -eq 0 ]; then
     fi
 fi
 
+# The call input's least delay in place, as an app keeping the call's
+# sound with its pictures sets it: the daemon says so, and the entity goes
+# on rather than starting again.
+if [ "$failed" -eq 0 ]; then
+    python3 -I "$here/least-call.py" "$config" 40000000
+    for i in $(seq 1 20); do
+        grep -qF "Callee Call: plays at least 40.0 ms after presentation" "$work/v1.log" && break
+        sleep 0.25
+    done
+    if ! grep -qF "Callee Call: plays at least 40.0 ms after presentation" "$work/v1.log"; then
+        echo "FAIL: v1's log does not say the call input takes its least delay"
+        failed=1
+    fi
+    if [ "$(grep -c "entity Callee as" "$work/v1.log")" != 1 ]; then
+        echo "FAIL: a least delay started the entity again:"
+        grep "entity Callee as" "$work/v1.log"
+        failed=1
+    fi
+fi
+
 # Calls off, in place.
 if [ "$failed" -eq 0 ]; then
     # As the daemon writes the file back, `call` is a table of its own;
@@ -182,4 +202,4 @@ fi
 echo "== v1's log"
 grep -E 'call' "$work/v1.log"
 echo "ok: an entity took calls: it answered Probe and Ring, woke its app once with the call,"
-echo "ok: muted its call output in place, and took none once the file said so"
+echo "ok: muted its call output and took its input's least delay in place, and took none once the file said so"

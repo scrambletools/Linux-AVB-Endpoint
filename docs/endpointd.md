@@ -859,6 +859,18 @@ call = true
   daemon takes it in place, and the journal says "<entity> <stream>:
   muted" or "unmuted". The talker reads its source all the same, so
   unmuting is at once.
+- **Sound with pictures:** the call output stamps its frames back toward
+  when the microphone captured them, as far as its max transit time
+  leaves room (12 ms in class B less 5 ms), and the status says how long
+  its samples waited from capture (`capture_lag_ns`) and how much of
+  that the stamps take back (`capture_stamped_ns`); the rest plays later
+  than its stamps say. The input says how long after its presentation
+  times it plays (`playout_ns`), the daemon's own choice about two
+  seconds in, and `least_delay` on it in nanoseconds, which
+  `EndpointConfig::set_call_least_delay` sets, plays it at least that
+  long after them, in place, so an app can hold the sound back to its
+  pictures; the journal says "<entity> <stream>: plays at least N ms
+  after presentation".
 - **Who sets it:** `EndpointConfig::set_call(Some((name, wake)))`, or
   `None` to stop. A change of name or wake takes effect in place; adding
   or taking away the call streams changes the entity's model, its other

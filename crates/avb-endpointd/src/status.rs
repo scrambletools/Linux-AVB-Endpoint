@@ -401,6 +401,23 @@ pub struct StreamStatus {
     /// An output sending silence (`muted` in the file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// For an input playing audio, how long after its presentation time
+    /// each sample plays, in nanoseconds, once its device has settled,
+    /// about two seconds into its stream: the later of the daemon's own
+    /// choice and `least_delay` in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playout_ns: Option<i64>,
+    /// For an output sending an audio device's sound, how long its samples
+    /// wait from their capture until sent, in nanoseconds, once measured,
+    /// about half a second into its stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_lag_ns: Option<i64>,
+    /// Of that, how much its presentation times take back toward the
+    /// capture: a call's as far as its max transit time leaves room, any
+    /// other's none. The rest, `capture_lag_ns` less this, the sound
+    /// plays later than its presentation time says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_stamped_ns: Option<i64>,
 }
 
 impl Default for StreamStatus {
@@ -419,6 +436,9 @@ impl Default for StreamStatus {
             dump: None,
             call: false,
             muted: false,
+            playout_ns: None,
+            capture_lag_ns: None,
+            capture_stamped_ns: None,
         }
     }
 }

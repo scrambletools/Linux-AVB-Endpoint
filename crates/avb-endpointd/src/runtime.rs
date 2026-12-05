@@ -1034,6 +1034,37 @@ impl Endpoint {
         }
     }
 
+    /// Gives its inputs the least delays `wanted`, its configured streams
+    /// as the file now has them, says: in place, each running listener
+    /// playing its sound that much after its presentation times at least,
+    /// from its next frames.
+    fn set_least_delays(&mut self, wanted: &[StreamConfig]) {
+        for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
+            let Some(held) = self.streams.get_mut(at) else {
+                continue;
+            };
+            if held.least_delay == wanted.least_delay || held.direction != Direction::In {
+                continue;
+            }
+            held.least_delay = wanted.least_delay;
+            if let Some(kept) = self.config.streams.get_mut(at) {
+                kept.least_delay = wanted.least_delay;
+            }
+            let said = wanted.least_delay.map_or("its own".into(), |least| {
+                format!("at least {:.1} ms", least as f64 / 1e6)
+            });
+            log(format!(
+                "{} {}: plays {said} after presentation",
+                self.config.name, held.name
+            ));
+            if let Some(input) = self.in_streams.iter().position(|&place| place == at)
+                && let Some(Listening::Audio(listener)) = &self.inputs[input].listener
+            {
+                listener.set_least_delay(Duration::from_nanos(wanted.least_delay.unwrap_or(0)));
+            }
+        }
+    }
+
     /// Mutes or unmutes its outputs as `wanted`, its configured streams
     /// as the file now has them, says: in place, each running talker
     /// sending silence or its source again from its next frame.
@@ -1937,8 +1968,8 @@ impl Runtime {
         }
         // An entry as it stands, with its instance written down, so one
         // left implicit compares equal to the same one made explicit.
-        // Calls' names and wakes, and outputs muted, change in place, so
-        // they don't count.
+        // Calls' names and wakes, outputs muted and inputs' least delays
+        // change in place, so they don't count.
         let settled = |entry: &EndpointConfig, instance: u8| EndpointConfig {
             instance: Some(instance),
             call: None,
@@ -1947,6 +1978,7 @@ impl Runtime {
                 .iter()
                 .map(|stream| StreamConfig {
                     muted: false,
+                    least_delay: None,
                     ..stream.clone()
                 })
                 .collect(),
@@ -2076,6 +2108,7 @@ impl Runtime {
             }
             let wanted = config.endpoints[place].stream_configs();
             endpoint.set_muted(&wanted);
+            endpoint.set_least_delays(&wanted);
         }
         if self.audio.is_none()
             && started
@@ -5126,6 +5159,9 @@ impl Runtime {
         match started {
             Ok(listener) => {
                 log(format!("{name}: listening to {}", stream.stream_id));
+                // Its place keeps a least delay from the stream before.
+                let least = self.endpoints[input.0].in_config(input.1).least_delay;
+                listener.set_least_delay(Duration::from_nanos(least.unwrap_or(0)));
                 let state = self.input_mut(input);
                 state.listener = Some(Listening::Audio(listener));
                 state.audio_error = audio_error;
@@ -7166,10 +7202,27 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
                     .and(endpoint.inputs[at].audio_error.clone()),
                 _ => None,
             };
+            // How a stream's sound is timed: an input's playout once its
+            // device settles, an output's wait from capture once measured.
+            let playout_ns = input.and_then(|at| match &endpoint.inputs[at].listener {
+                Some(Listening::Audio(listener)) => {
+                    listener.stats().playout.map(|(delay, _)| delay)
+                }
+                _ => None,
+            });
+            let capture = output.and_then(|at| {
+                endpoint.outputs[at]
+                    .talker
+                    .as_ref()
+                    .and_then(|talker| talker.stats().capture)
+            });
             StreamStatus {
                 talker,
                 dump,
                 audio_error,
+                playout_ns,
+                capture_lag_ns: capture.map(|(lag, _)| lag),
+                capture_stamped_ns: capture.map(|(_, stamped)| stamped),
                 call: stream.call,
                 muted: stream.muted && stream.direction == Direction::Out,
                 direction: stream.direction,
@@ -7751,6 +7804,33 @@ mod tests {
         wanted[1].muted = false;
         endpoint.set_muted(&wanted);
         assert!(!endpoint.streams[1].muted && !endpoint.config.streams[1].muted);
+    }
+
+    /// A call input's least delay changes its stream and the configuration
+    /// it keeps in place; an output's means nothing.
+    #[test]
+    fn a_call_input_takes_its_least_delay_in_place() {
+        let streams = vec![
+            StreamConfig::call_stream(Direction::Out),
+            StreamConfig::call_stream(Direction::In),
+        ];
+        let mut endpoint = endpoint(streams.clone());
+        let mut wanted = streams;
+        wanted[0].least_delay = Some(10_000_000);
+        wanted[1].least_delay = Some(38_000_000);
+        endpoint.set_least_delays(&wanted);
+        let delays: Vec<Option<u64>> = endpoint.streams[..2]
+            .iter()
+            .map(|stream| stream.least_delay)
+            .collect();
+        assert_eq!(delays, [None, Some(38_000_000)]);
+        assert_eq!(endpoint.config.streams[1].least_delay, Some(38_000_000));
+        // Not listening, it says no playout yet.
+        let statuses = stream_statuses(&endpoint, None);
+        assert_eq!(statuses[1].playout_ns, None);
+        wanted[1].least_delay = None;
+        endpoint.set_least_delays(&wanted);
+        assert_eq!(endpoint.streams[1].least_delay, None);
     }
 
     fn stream(direction: Direction, channels: u16) -> StreamConfig {

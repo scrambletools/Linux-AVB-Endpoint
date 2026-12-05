@@ -370,6 +370,13 @@ pub struct StreamConfig {
     /// when left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// For an input, the least time after its presentation time each
+    /// sample plays, in nanoseconds, later than the daemon would choose
+    /// itself where that is sooner, as for an app keeping a call's sound
+    /// with its pictures; a change takes effect in place. The daemon's
+    /// own choice when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least_delay: Option<u64>,
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -403,6 +410,7 @@ impl StreamConfig {
             dump_limit_mb: None,
             call: false,
             muted: false,
+            least_delay: None,
         }
     }
 
@@ -926,6 +934,25 @@ impl EndpointConfig {
         for stream in &mut self.streams {
             if stream.call && stream.direction == Direction::Out && stream.muted != muted {
                 stream.muted = muted;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Plays the call input's sound at least `least` after its
+    /// presentation times, as an app keeping it with the call's pictures
+    /// asks, or at the daemon's own choice again with none: in place, the
+    /// stream going on as it was. Whether the file changed; nothing changes
+    /// where it has no call input.
+    pub fn set_call_least_delay(&mut self, least: Option<std::time::Duration>) -> bool {
+        let least = least
+            .filter(|least| !least.is_zero())
+            .map(|least| u64::try_from(least.as_nanos()).unwrap_or(u64::MAX));
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if stream.call && stream.direction == Direction::In && stream.least_delay != least {
+                stream.least_delay = least;
                 changed = true;
             }
         }
@@ -1772,6 +1799,29 @@ mod tests {
         let again: EndpointConfig = toml::from_str(&text).expect("reads");
         assert_eq!(again, entity, "{text}");
         assert!(entity.set_call_muted(false));
+        // A least delay is the call input's alone, in the file; none, or
+        // zero, is the daemon's own choice.
+        let least = Some(std::time::Duration::from_millis(38));
+        assert!(entity.set_call_least_delay(least));
+        assert!(!entity.set_call_least_delay(least), "already so");
+        let delays: Vec<Option<u64>> = entity
+            .streams
+            .iter()
+            .map(|stream| stream.least_delay)
+            .collect();
+        assert_eq!(delays, [None, None, None, Some(38_000_000)]);
+        let text = toml::to_string(&entity).expect("writes");
+        assert!(text.contains("least_delay = 38000000"), "{text}");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        assert!(entity.set_call_least_delay(Some(std::time::Duration::ZERO)));
+        assert!(
+            entity
+                .streams
+                .iter()
+                .all(|stream| stream.least_delay.is_none())
+        );
+        assert!(!entity.set_call_least_delay(None));
         let read = entry(
             "[[endpoint]]\nname = \"E\"\ncall = { name = \"Pi\", wake = \"dbus:run.plaa\" }\n",
         );
