@@ -839,9 +839,16 @@ call = true
   input named "Call", marked `call = true`, after its streams where it
   has none, and `set_call(None)` takes them away. They are apart from
   Playback and Listen, whose output may feed speakers: two channels at
-  48 kHz, class A, the output from the default capture device and the
-  input to the default playback device, which the daemon runs itself,
-  rate matching included. Neither device is held between calls: the
+  48 kHz, the output from the default capture device and the input to
+  the default playback device, which the daemon runs itself, rate
+  matching included. Both go in class B alone, offering class B's AAF
+  formats only (48 kHz in 32 bits, `0x020502200080C000`, by default),
+  as a Mac's own AVB takes class A AAF to itself, where no app hears it;
+  a call stream that kept a class A format in the file comes back in
+  class B. The output takes the microphone as a voice, held short: it
+  asks for chunks of 5 ms and keeps 5 ms beyond them, about 10 ms
+  sooner than another stream from a device, and a mono microphone
+  fills both channels. Neither device is held between calls: the
   talker opens the microphone as its first listener gets ready and
   closes it as the last goes, and the input opens the speaker only while
   it listens. The app binds each side's inputs to the other's outputs

@@ -863,6 +863,10 @@ impl Endpoint {
             // as the format decides the class.
             let channels = stream.channels.clamp(1, 60);
             let class_b = output && stream.class == SrClass::B;
+            // A call's streams go in class B alone, both ways: a Mac's own
+            // AVB takes class A AAF to itself, where no app hears it. A
+            // call stream that kept a class A format comes back in class
+            // B's of its size.
             // A pool stream's formats are up-to formats, so it takes a
             // remote stream's current format at any count of channels up
             // to its own, rather than the remote stream being set to one.
@@ -871,6 +875,11 @@ impl Endpoint {
                 formats::offered(channels, class_b)
                     .into_iter()
                     .map(devices::up_to)
+                    .collect()
+            } else if stream.call {
+                formats::offered(channels, true)
+                    .into_iter()
+                    .filter(|format| format.is_class_b())
                     .collect()
             } else {
                 formats::offered(channels, class_b)
@@ -7451,6 +7460,58 @@ mod tests {
             model.outputs[1].current_format,
             formats::aaf(48_000, 8, 32, formats::CLASS_A_FRAMES)
         );
+    }
+
+    /// A call's output takes its device as a voice, held short; any other
+    /// output its device as it is.
+    #[test]
+    fn a_call_output_takes_its_device_as_a_voice() {
+        let call = StreamConfig::call_stream(Direction::Out);
+        assert_eq!(
+            call.source(),
+            Source::Voice {
+                name: None,
+                first_channel: 0,
+            }
+        );
+        let other = StreamConfig {
+            call: false,
+            ..call
+        };
+        assert_eq!(
+            other.source(),
+            Source::Device {
+                name: None,
+                first_channel: 0,
+            }
+        );
+    }
+
+    /// A call's streams offer class B's formats alone, both ways, starting
+    /// at 48 kHz in 32 bits; one kept in a class A format comes back in
+    /// class B, and its output is reserved in class B.
+    #[test]
+    fn call_streams_go_in_class_b_both_ways() {
+        let class_a = formats::aaf(48_000, 2, 32, formats::CLASS_A_FRAMES);
+        let kept = |direction| StreamConfig {
+            format: Some(format!("{:#018x}", class_a.0)),
+            ..StreamConfig::call_stream(direction)
+        };
+        let device = endpoint(vec![
+            StreamConfig::call_stream(Direction::Out),
+            StreamConfig::call_stream(Direction::In),
+            kept(Direction::Out),
+            kept(Direction::In),
+        ]);
+        let model = device.entity.model();
+        let class_b = formats::aaf(48_000, 2, 32, formats::CLASS_B_FRAMES);
+        assert_eq!(class_b.0, 0x0205_0220_0080_c000);
+        for stream in model.outputs.iter().chain(&model.inputs) {
+            assert!(!stream.formats.is_empty());
+            assert!(stream.formats.iter().all(|format| format.is_class_b()));
+            assert_eq!(stream.current_format, class_b);
+            assert!(stream.class_b());
+        }
     }
 
     /// Every declaration goes out again from LeaveAllTime to half as much

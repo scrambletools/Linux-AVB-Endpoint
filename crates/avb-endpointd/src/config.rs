@@ -407,8 +407,9 @@ impl StreamConfig {
     }
 
     /// A call stream of `direction`, "Call": two channels at 48 kHz, class
-    /// A, from the default capture device or to the default playback
-    /// device, which it holds only while its stream runs.
+    /// B alone (its formats are class B's), from the default capture
+    /// device or to the default playback device, which it holds only while
+    /// its stream runs.
     pub fn call_stream(direction: Direction) -> Self {
         StreamConfig {
             name: "Call".into(),
@@ -603,10 +604,20 @@ impl StreamConfig {
         self.has_audio() && self.audio.as_deref() == Some(ANALYZE)
     }
 
-    /// Where an output's audio comes from, but for a virtual device.
+    /// Where an output's audio comes from, but for a virtual device: a
+    /// call's device as a voice, held short.
     #[cfg(feature = "daemon")]
     pub fn source(&self) -> Source {
-        source_of(self.audio.as_deref(), self.first_channel)
+        match source_of(self.audio.as_deref(), self.first_channel) {
+            Source::Device {
+                name,
+                first_channel,
+            } if self.call => Source::Voice {
+                name,
+                first_channel,
+            },
+            other => other,
+        }
     }
 
     /// Where an input's audio goes, but for a virtual device.

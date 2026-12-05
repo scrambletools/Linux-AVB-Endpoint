@@ -33,7 +33,7 @@ all = { level = "warn", priority = -1 }
 # come from that commit, all four, so there is one of each. The release
 # takes this out.
 [patch.crates-io]
-atdecc = { git = "https://github.com/scrambletools/avb", rev = "a839418c0d45218db4792f90111fa563466f2486" }
-avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "a839418c0d45218db4792f90111fa563466f2486" }
-avb-net = { git = "https://github.com/scrambletools/avb", rev = "a839418c0d45218db4792f90111fa563466f2486" }
-avb-stream = { git = "https://github.com/scrambletools/avb", rev = "a839418c0d45218db4792f90111fa563466f2486" }
+atdecc = { git = "https://github.com/scrambletools/avb", rev = "24bcf70191b333701ee005c35c04c3c5ded2ccb5" }
+avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "24bcf70191b333701ee005c35c04c3c5ded2ccb5" }
+avb-net = { git = "https://github.com/scrambletools/avb", rev = "24bcf70191b333701ee005c35c04c3c5ded2ccb5" }
+avb-stream = { git = "https://github.com/scrambletools/avb", rev = "24bcf70191b333701ee005c35c04c3c5ded2ccb5" }
