@@ -417,13 +417,15 @@ impl StreamConfig {
     /// A call stream of `direction`, "Call": two channels at 48 kHz, class
     /// B alone (its formats are class B's), from the default capture
     /// device or to the default playback device, which it holds only while
-    /// its stream runs.
+    /// its stream runs. The output starts muted, so the microphone is
+    /// heard only once the app unmutes it for a call it answered.
     pub fn call_stream(direction: Direction) -> Self {
         StreamConfig {
             name: "Call".into(),
             channels: 2,
             audio: Some("default".into()),
             call: true,
+            muted: direction == Direction::Out,
             ..StreamConfig::new(direction)
         }
     }
@@ -889,11 +891,12 @@ impl EndpointConfig {
 
     /// Sets how the entity takes calls: `(name, wake)` as [`CallConfig`]
     /// takes them, with a call stream each way after its streams where it
-    /// has none ([`StreamConfig::call_stream`]); or none, so it takes none,
-    /// and its call streams go. Whether the file changed. A change of name
-    /// or wake alone takes effect in place; adding or taking away the
-    /// streams changes the entity's model, its other streams keeping their
-    /// places, so controllers' bindings to them carry over.
+    /// has none ([`StreamConfig::call_stream`]), the output muted; or
+    /// none, so it takes none, and its call streams go. Whether the file
+    /// changed. A change of name or wake alone takes effect in place;
+    /// adding or taking away the streams changes the entity's model, its
+    /// other streams keeping their places, so controllers' bindings to
+    /// them carry over.
     pub fn set_call(&mut self, call: Option<(&str, &str)>) -> bool {
         let wanted = call.map(|(name, wake)| CallConfig {
             name: name.trim().to_owned(),
@@ -1790,14 +1793,17 @@ mod tests {
                 .iter()
                 .all(|stream| stream.channels == 2)
         );
-        // Muting is the call output's alone, and in the file.
-        assert!(entity.set_call_muted(true));
-        assert!(!entity.set_call_muted(true), "already so");
+        // The call output starts muted, in the file; muting is the call
+        // output's alone.
         let muted: Vec<bool> = entity.streams.iter().map(|stream| stream.muted).collect();
         assert_eq!(muted, [false, false, true, false]);
+        assert!(!entity.set_call_muted(true), "already so");
         let text = toml::to_string(&entity).expect("writes");
+        assert!(text.contains("muted = true"), "{text}");
         let again: EndpointConfig = toml::from_str(&text).expect("reads");
         assert_eq!(again, entity, "{text}");
+        assert!(entity.set_call_muted(false));
+        assert!(entity.set_call_muted(true));
         assert!(entity.set_call_muted(false));
         // A least delay is the call input's alone, in the file; none, or
         // zero, is the daemon's own choice.

@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -123,29 +123,54 @@ pub enum AppOpen {
     Open,
 }
 
-/// Where an app's [`AppOpen`] is kept, as a thread finds it out.
+/// Where an app's [`AppOpen`] is kept, as a thread finds it out, with
+/// how many answers the bus has given, so a new one can be told.
 #[derive(Debug, Clone)]
-pub struct AppWatch(Arc<AtomicU8>);
+pub struct AppWatch {
+    open: Arc<AtomicU8>,
+    answers: Arc<AtomicU32>,
+}
 
 impl Default for AppWatch {
     fn default() -> Self {
-        AppWatch(Arc::new(AtomicU8::new(AppOpen::Unknown as u8)))
+        AppWatch {
+            open: Arc::new(AtomicU8::new(AppOpen::Unknown as u8)),
+            answers: Arc::new(AtomicU32::new(0)),
+        }
     }
 }
 
 impl AppWatch {
     pub fn get(&self) -> AppOpen {
-        match self.0.load(Ordering::Relaxed) {
+        match self.open.load(Ordering::Acquire) {
             x if x == AppOpen::Open as u8 => AppOpen::Open,
             x if x == AppOpen::Closed as u8 => AppOpen::Closed,
             _ => AppOpen::Unknown,
         }
     }
 
+    /// How many answers the bus has given: one more as each check ends.
+    pub fn answers(&self) -> u32 {
+        self.answers.load(Ordering::Acquire)
+    }
+
+    /// Keeps `said` as the bus's latest answer, counting it.
+    fn answer(open: &AtomicU8, answers: &AtomicU32, said: AppOpen) {
+        open.store(said as u8, Ordering::Release);
+        answers.fetch_add(1, Ordering::Release);
+    }
+
+    /// Keeps `said` as though the bus had answered so.
+    #[cfg(test)]
+    pub fn answered(&self, said: AppOpen) {
+        AppWatch::answer(&self.open, &self.answers, said);
+    }
+
     /// Asks the session bus on a thread of its own whether `name` has an
     /// owner, keeping the answer; unknown where the bus doesn't say.
     pub fn check(&self, name: &str) {
-        let kept = self.0.clone();
+        let open = self.open.clone();
+        let answers = self.answers.clone();
         let args = [
             "--user",
             "--timeout=2",
@@ -170,12 +195,12 @@ impl AppWatch {
                     .ok()
                     .filter(|output| output.status.success())
                     .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
-                let open = match answer.as_deref() {
+                let said = match answer.as_deref() {
                     Some("b true") => AppOpen::Open,
                     Some("b false") => AppOpen::Closed,
                     _ => AppOpen::Unknown,
                 };
-                kept.store(open as u8, Ordering::Relaxed);
+                AppWatch::answer(&open, &answers, said);
             });
     }
 }

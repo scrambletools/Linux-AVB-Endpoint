@@ -552,11 +552,78 @@ struct Endpoint {
     /// last said, and when the bus was last asked.
     call_app: crate::wake::AppWatch,
     call_checked: Option<std::time::Instant>,
+    /// Whether that app has left the bus while its call output is unmuted.
+    call_gone: CallAppGone,
 }
 
 /// The least time between two askings of the session bus whether an
 /// entity's call app is open.
 const CALL_APP_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the app taking an entity's calls has left the session bus
+/// while its call output is unmuted, as the bus's answers since say, so
+/// the daemon mutes the output where the app died mid-call (plaa,
+/// 2026-12-06): no microphone is heard but in a call the app answered.
+#[derive(Debug, Default)]
+struct CallAppGone {
+    /// Whether the output was unmuted at the last look.
+    watching: bool,
+    /// The bus's answers counted, so only a new one counts.
+    seen: u32,
+    /// New answers in a row saying the app's name has no owner.
+    closed: u8,
+    /// Whether an answer since the daemon started said it has one.
+    owned: bool,
+    /// Whether the journal has said the bus gave no answer, since it
+    /// last gave one.
+    unanswered: bool,
+}
+
+impl CallAppGone {
+    /// Takes the bus's latest answer `open`, its `answers` so far, at a
+    /// look while the call output is `unmuted` or not: whether to mute it.
+    /// Only answers given since the output was last seen unmuted count; it
+    /// is muted after two in a row saying the name has no owner, or the
+    /// first where none since the daemon started said it had one. An
+    /// answer the bus didn't give counts as neither, the first since it
+    /// gave one said ([`CallAppGone::unanswered`]).
+    fn look(&mut self, unmuted: bool, open: crate::wake::AppOpen, answers: u32) -> bool {
+        use crate::wake::AppOpen;
+        if open == AppOpen::Open {
+            self.owned = true;
+        }
+        if !unmuted {
+            self.watching = false;
+            return false;
+        }
+        if !self.watching {
+            self.watching = true;
+            self.seen = answers;
+            self.closed = 0;
+            return false;
+        }
+        if answers != self.seen {
+            self.seen = answers;
+            match open {
+                AppOpen::Open => self.closed = 0,
+                AppOpen::Closed => self.closed = self.closed.saturating_add(1),
+                AppOpen::Unknown => {}
+            }
+            if open != AppOpen::Unknown {
+                self.unanswered = false;
+            }
+        }
+        self.closed >= if self.owned { 2 } else { 1 }
+    }
+
+    /// Whether the journal is to say the bus gave no answer at the last
+    /// look: the first time since it last gave one.
+    fn unanswered(&mut self, open: crate::wake::AppOpen) -> bool {
+        let say = self.watching && open == crate::wake::AppOpen::Unknown && !self.unanswered;
+        self.unanswered |= say;
+        say
+    }
+}
 
 /// How an entity's `call` has it take calls, if it does: none, said why,
 /// where its name or wake isn't one.
@@ -1031,7 +1098,56 @@ impl Endpoint {
             clock_unlocks: 0,
             call_app: crate::wake::AppWatch::default(),
             call_checked: None,
+            call_gone: CallAppGone::default(),
         }
+    }
+
+    /// The bus name of the app taking its calls, where calls wake it by
+    /// D-Bus and its call output is unmuted: what the daemon watches.
+    fn call_watch(&self) -> Option<String> {
+        let call = self.config.call.as_ref()?;
+        let Some(crate::wake::Wake::DBus(bus)) = crate::wake::Wake::parse(&call.wake) else {
+            return None;
+        };
+        self.streams
+            .iter()
+            .take(self.configured)
+            .any(|stream| stream.call && stream.direction == Direction::Out && !stream.muted)
+            .then_some(bus)
+    }
+
+    /// At a look: the bus name of the app taking its calls, where it has
+    /// left the bus while the call output is unmuted, so the output is to
+    /// be muted.
+    fn call_app_gone(&mut self) -> Option<String> {
+        let bus = self.call_watch();
+        // The count first: an answer counted is then at least as new as
+        // the one read, as the check keeps it before counting it.
+        let answers = self.call_app.answers();
+        let open = self.call_app.get();
+        let gone = self.call_gone.look(bus.is_some(), open, answers);
+        if let Some(bus) = &bus
+            && answers != 0
+            && self.call_gone.unanswered(open)
+        {
+            log(format!(
+                "{}: the session bus didn't say whether dbus:{bus} has an owner; \
+                 its call output stays as it is",
+                self.config.name
+            ));
+        }
+        bus.filter(|_| gone)
+    }
+
+    /// Mutes its call output in place, the journal saying `because`.
+    fn mute_call(&mut self, because: &str) {
+        let mut wanted = self.streams.clone();
+        for stream in &mut wanted {
+            if stream.call && stream.direction == Direction::Out {
+                stream.muted = true;
+            }
+        }
+        self.set_muted(&wanted, Some(because));
     }
 
     /// Gives its inputs the least delays `wanted`, its configured streams
@@ -1067,8 +1183,9 @@ impl Endpoint {
 
     /// Mutes or unmutes its outputs as `wanted`, its configured streams
     /// as the file now has them, says: in place, each running talker
-    /// sending silence or its source again from its next frame.
-    fn set_muted(&mut self, wanted: &[StreamConfig]) {
+    /// sending silence or its source again from its next frame. The
+    /// journal says so, and `because` where given.
+    fn set_muted(&mut self, wanted: &[StreamConfig], because: Option<&str>) {
         for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
             let Some(held) = self.streams.get_mut(at) else {
                 continue;
@@ -1081,7 +1198,13 @@ impl Endpoint {
                 kept.muted = wanted.muted;
             }
             let said = if wanted.muted { "muted" } else { "unmuted" };
-            log(format!("{} {}: {said}", self.config.name, held.name));
+            let because = because.map(|because| format!(", {because}"));
+            log(format!(
+                "{} {}: {said}{}",
+                self.config.name,
+                held.name,
+                because.unwrap_or_default()
+            ));
             if let Some(out) = self.out_streams.iter().position(|&place| place == at)
                 && let Some(talker) = &self.outputs[out].talker
             {
@@ -1907,6 +2030,7 @@ impl Runtime {
             if look {
                 self.last_look = Clock::now();
                 self.note_audio_errors();
+                self.watch_call_apps();
                 self.write_status();
                 self.retry_link();
                 self.release_held();
@@ -2107,7 +2231,7 @@ impl Runtime {
                 endpoint.entity.set_call(settings);
             }
             let wanted = config.endpoints[place].stream_configs();
-            endpoint.set_muted(&wanted);
+            endpoint.set_muted(&wanted, None);
             endpoint.set_least_delays(&wanted);
         }
         if self.audio.is_none()
@@ -3368,6 +3492,31 @@ impl Runtime {
                 keep(entry);
             }
         });
+    }
+
+    /// Mutes an entity's call output, in place and in the file, once the
+    /// app taking its calls has left the session bus while it was unmuted
+    /// ([`CallAppGone`]), asking the bus at each look while it is.
+    fn watch_call_apps(&mut self) {
+        let now = std::time::Instant::now();
+        for index in 0..self.endpoints.len() {
+            let endpoint = &mut self.endpoints[index];
+            if let Some(bus) = endpoint.call_app_gone() {
+                endpoint.mute_call(&format!("dbus:{bus} has no owner"));
+                let instance = endpoint.config.instance_at(endpoint.place);
+                if let Some(entry) = self.config.endpoints.get_mut(endpoint.place) {
+                    entry.set_call_muted(true);
+                }
+                self.write_back(|file| {
+                    if let Some(entry) = file.entity_mut(instance) {
+                        entry.set_call_muted(true);
+                    }
+                });
+            } else if let Some(bus) = endpoint.call_watch() {
+                endpoint.call_checked = Some(now);
+                endpoint.call_app.check(&bus);
+            }
+        }
     }
 
     /// Changes the configuration file under its edit lock, as an app
@@ -7774,8 +7923,9 @@ mod tests {
         Endpoint::new(config, 4, mac, "enp2s0", ClockIdentity(1), (0, 0))
     }
 
-    /// Muting a call output changes its stream and the configuration it
-    /// keeps in place, and nothing else; the status says so.
+    /// A call output starts muted; unmuting and muting it change its
+    /// stream and the configuration it keeps in place, and nothing else;
+    /// the status says so.
     #[test]
     fn a_call_output_is_muted_in_place() {
         let streams = vec![
@@ -7784,16 +7934,23 @@ mod tests {
             StreamConfig::call_stream(Direction::In),
         ];
         let mut endpoint = endpoint(streams.clone());
+        let muted = |endpoint: &Endpoint| -> Vec<bool> {
+            endpoint.streams[..3]
+                .iter()
+                .map(|stream| stream.muted)
+                .collect()
+        };
+        assert_eq!(muted(&endpoint), [false, true, false]);
         let mut wanted = streams;
+        wanted[1].muted = false;
+        endpoint.set_muted(&wanted, None);
+        assert_eq!(muted(&endpoint), [false, false, false]);
+        assert!(!endpoint.config.streams[1].muted);
         wanted[1].muted = true;
         // An input's muted means nothing.
         wanted[2].muted = true;
-        endpoint.set_muted(&wanted);
-        let muted: Vec<bool> = endpoint.streams[..3]
-            .iter()
-            .map(|stream| stream.muted)
-            .collect();
-        assert_eq!(muted, [false, true, false]);
+        endpoint.set_muted(&wanted, None);
+        assert_eq!(muted(&endpoint), [false, true, false]);
         assert!(endpoint.config.streams[1].muted);
         let statuses = stream_statuses(&endpoint, None);
         let said: Vec<(bool, bool)> = statuses[..3]
@@ -7801,9 +7958,90 @@ mod tests {
             .map(|status| (status.call, status.muted))
             .collect();
         assert_eq!(said, [(false, false), (true, true), (true, false)]);
-        wanted[1].muted = false;
-        endpoint.set_muted(&wanted);
-        assert!(!endpoint.streams[1].muted && !endpoint.config.streams[1].muted);
+    }
+
+    /// Only the bus's new answers since the call output was unmuted count:
+    /// two in a row saying the app's name has no owner mute it, or the
+    /// first where none since the start said it had one; an answer the bus
+    /// didn't give counts as neither, and one saying it has an owner
+    /// starts the count again.
+    #[test]
+    fn a_call_app_has_gone_after_answers_say_so() {
+        use crate::wake::AppOpen::{Closed, Open, Unknown};
+        // Never seen owned: the first new answer with no owner mutes, but
+        // not one from before the output was unmuted.
+        let mut gone = CallAppGone::default();
+        assert!(!gone.look(false, Closed, 1));
+        assert!(!gone.look(true, Closed, 1), "begins watching");
+        assert!(!gone.look(true, Closed, 1), "no new answer");
+        assert!(!gone.look(true, Unknown, 2));
+        assert!(gone.unanswered(Unknown), "said once");
+        assert!(!gone.look(true, Unknown, 2));
+        assert!(!gone.unanswered(Unknown));
+        assert!(gone.look(true, Closed, 3));
+        assert!(!gone.unanswered(Closed));
+        assert!(gone.look(true, Unknown, 4));
+        assert!(gone.unanswered(Unknown), "said again after an answer");
+        // Owned once: two in a row.
+        let mut gone = CallAppGone::default();
+        assert!(!gone.look(false, Open, 4));
+        assert!(!gone.look(true, Open, 4));
+        assert!(!gone.look(true, Closed, 5));
+        assert!(!gone.look(true, Open, 6), "back: counts again");
+        assert!(!gone.look(true, Closed, 7));
+        assert!(!gone.look(true, Unknown, 8), "neither");
+        assert!(gone.look(true, Closed, 9));
+        // Muted, it stops watching; unmuted again, it starts afresh.
+        assert!(!gone.look(false, Closed, 9));
+        assert!(!gone.look(true, Closed, 9));
+        assert!(!gone.look(true, Closed, 10));
+        assert!(gone.look(true, Closed, 11));
+    }
+
+    /// An entity whose call app leaves the bus mid-call has its call
+    /// output muted, saying why, its other outputs as they were; nothing
+    /// is watched while it is muted, or where calls wake no D-Bus app.
+    #[test]
+    fn a_call_output_is_muted_as_its_app_leaves_the_bus() {
+        use crate::wake::AppOpen::{Closed, Open};
+        let mut unmuted = StreamConfig::call_stream(Direction::Out);
+        unmuted.muted = false;
+        let streams = vec![
+            stream(Direction::Out, 2),
+            unmuted,
+            StreamConfig::call_stream(Direction::In),
+        ];
+        let mut desk = endpoint(streams.clone());
+        assert_eq!(desk.call_watch(), None, "takes no calls");
+        desk.config.call = Some(crate::config::CallConfig {
+            name: "Desk".into(),
+            wake: "dbus:run.plaa".into(),
+        });
+        assert_eq!(desk.call_watch().as_deref(), Some("run.plaa"));
+        desk.call_app.answered(Open);
+        assert_eq!(desk.call_app_gone(), None, "begins watching");
+        desk.call_app.answered(Open);
+        assert_eq!(desk.call_app_gone(), None);
+        desk.call_app.answered(Closed);
+        assert_eq!(desk.call_app_gone(), None, "once");
+        desk.call_app.answered(Closed);
+        let bus = desk.call_app_gone().expect("gone");
+        desk.mute_call(&format!("dbus:{bus} has no owner"));
+        let muted: Vec<bool> = desk.streams[..3]
+            .iter()
+            .map(|stream| stream.muted)
+            .collect();
+        assert_eq!(muted, [false, true, false]);
+        assert!(desk.config.streams[1].muted);
+        assert_eq!(desk.call_watch(), None, "muted");
+        assert_eq!(desk.call_app_gone(), None);
+        // A wake by unit can't be watched.
+        let mut endpoint = endpoint(streams);
+        endpoint.config.call = Some(crate::config::CallConfig {
+            name: "Desk".into(),
+            wake: "unit:plaa.service".into(),
+        });
+        assert_eq!(endpoint.call_watch(), None);
     }
 
     /// A call input's least delay changes its stream and the configuration
