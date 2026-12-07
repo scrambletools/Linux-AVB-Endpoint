@@ -801,7 +801,7 @@ call = true
 ```
 
 - **The messages:** AECP vendor unique, under Scramble Tools' MA-S with
-  protocol ID `8C-1F-64-36-C0-CA`, as `atdecc::call` encodes them: a u16
+  protocol ID `8C-1F-64-36-C0-09`, as `atdecc::call` encodes them: a u16
   message (bit 15 `u`, always 0), a u16 version (2), a u64 `call_id`,
   then the message's own fields. Probe 1, Ring 2, Ringing 3, Accept 4,
   Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9. From version 2 the
