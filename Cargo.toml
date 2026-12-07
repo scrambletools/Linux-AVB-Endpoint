@@ -30,8 +30,8 @@ all = { level = "warn", priority = -1 }
 # atdecc 0.3.1, whose entities say VIDEO_SINK for video inputs and take
 # calls (atdecc::call), and avb-stream's muting, are on scrambletools/avb
 # main but not yet on crates.io: until they are released, the avb crates
-# come from that commit, all four, so there is one of each. The release
-# takes this out.
+# come from that commit, all four, so there is one of each. The 0.4.1
+# packages are built with this; it comes out once those are released.
 [patch.crates-io]
 atdecc = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }
 avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }

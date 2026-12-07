@@ -1,0 +1,70 @@
+# Changelog
+
+Each avb-endpointd release's changes, newest first. Each section is also
+its GitHub release's notes. Releases before 0.4.1 are on the
+[releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
+
+## [0.4.1] (2026-12-07)
+
+Everything new is off by default: a daemon with 0.4.0's settings runs
+as before.
+
+### Video
+
+- Video inputs (`video = true` on an input): a controller can connect a
+  camera, such as Scramble's ESP camera, to this computer. An input
+  takes H.264 or progressive MJPEG, reserves its stream on MSRP and
+  counts its frames; an app takes the pictures off the port itself.
+- PipeWire cameras: an input listening to MJPEG can show as a PipeWire
+  camera (`camera = true`). With `cameras = "all"`, or `[[camera]]`
+  entries pinning some, each MJPEG video talker on the network is listed
+  as a camera whether or not anything streams, and connected only while
+  an app shows it.
+- Video outputs (`video = true` on an output): an app sends a camera's
+  pictures to the network. The daemon describes and reserves the
+  stream, in class B, and the status gives the app what it may send.
+- Dumps: `dump = "<folder>"` on a video input writes what it takes to a
+  clip that keeps each picture's time, H.264 in an .mp4 and MJPEG in an
+  .mkv, with a .csv of each picture's arrival. `dump_raw = true` keeps
+  the pictures as they came too, and `dump_limit_mb` caps the files.
+- Waking an app: `wake = "dbus:<name>"`, or
+  `wake = "unit:<name>.service"`, starts an app as an input starts
+  listening, or as a video output's first listener gets ready.
+
+### Calls
+
+- `call = { name, wake }` on an entity takes calls between computers for
+  the app that shows them, such as plaa. The daemon answers a
+  controller's Probe and Ring while the app is closed, and wakes it with
+  the call. The messages are AECP vendor unique, under protocol ID
+  8C-1F-64-36-C0-09.
+- Turning calls on adds a "Call" output and input for the call's sound,
+  in class B, from the default microphone and to the default speaker.
+  The microphone opens only while the output has a listener, and the
+  speaker only while the input listens.
+- The Call output starts muted, and the app unmutes it for a call it
+  answered. While it is unmuted, the daemon checks every 2 s that the
+  call's app is still on the session bus, and mutes the output, in
+  place and in the file, once the app is gone or the bus doesn't
+  answer.
+- Lip sync: the status gives an output's capture lag and an input's
+  playout, and `least_delay` on the Call input plays its sound at least
+  that long after its presentation times.
+
+### Status
+
+- The status gives the daemon's `version` and the `features` it knows,
+  so an app writes a setting only where the daemon reads it.
+- A stream's `audio_error` says why its audio device failed it, as a
+  device that won't open or a headset unplugged.
+
+### Dependencies
+
+- The avb crates come from scrambletools/avb 8983088 by git, as atdecc
+  0.3.1 and avb-stream's changes aren't on crates.io yet. This brings
+  avb-mrp 0.1.8, which splits MRPDUs too big for one frame. Building
+  from source fetches them from github.com.
+- avb-pipewire 0.3.1 adds the cameras' VirtualCamera.
+- This release's crates are not on crates.io.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.4.0...avb-endpointd-v0.4.1
