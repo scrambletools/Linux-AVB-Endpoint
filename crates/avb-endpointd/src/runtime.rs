@@ -564,64 +564,79 @@ const CALL_APP_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 /// while its call output is unmuted, as the bus's answers since say, so
 /// the daemon mutes the output where the app died mid-call (plaa,
 /// 2026-12-06): no microphone is heard but in a call the app answered.
+/// A check the bus doesn't answer counts as an answer saying the app is
+/// gone (John, 2026-12-07, "Mute it").
 #[derive(Debug, Default)]
 struct CallAppGone {
     /// Whether the output was unmuted at the last look.
     watching: bool,
     /// The bus's answers counted, so only a new one counts.
     seen: u32,
-    /// New answers in a row saying the app's name has no owner.
-    closed: u8,
+    /// Looks in a row at which the bus said the app's name has no owner,
+    /// or didn't answer.
+    missed: u8,
     /// Whether an answer since the daemon started said it has one.
     owned: bool,
-    /// Whether the journal has said the bus gave no answer, since it
-    /// last gave one.
-    unanswered: bool,
+}
+
+/// Why an entity's call app counts as gone from the session bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppGone {
+    /// The bus said its name has no owner.
+    NoOwner,
+    /// The bus gave no answer: none it could give, or none in the time
+    /// between two looks.
+    NoAnswer,
 }
 
 impl CallAppGone {
-    /// Takes the bus's latest answer `open`, its `answers` so far, at a
-    /// look while the call output is `unmuted` or not: whether to mute it.
-    /// Only answers given since the output was last seen unmuted count; it
-    /// is muted after two in a row saying the name has no owner, or the
-    /// first where none since the daemon started said it had one. An
-    /// answer the bus didn't give counts as neither, the first since it
-    /// gave one said ([`CallAppGone::unanswered`]).
-    fn look(&mut self, unmuted: bool, open: crate::wake::AppOpen, answers: u32) -> bool {
+    /// Takes the bus's latest answer `open`, its `answers` so far, and
+    /// whether a check asked a look or more ago is `overdue`, at a look
+    /// while the call output is `unmuted` or not: why to mute it, if it
+    /// is to be. Only looks since the output was last seen unmuted count:
+    /// one with a new answer saying the name has no owner, or with none
+    /// where one is overdue, or with one the bus couldn't give, is a
+    /// miss; one with a new answer saying it has one starts the count
+    /// again. Two misses in a row mute it, or the first where no answer
+    /// since the daemon started said the name had an owner.
+    fn look(
+        &mut self,
+        unmuted: bool,
+        open: crate::wake::AppOpen,
+        answers: u32,
+        overdue: bool,
+    ) -> Option<AppGone> {
         use crate::wake::AppOpen;
         if open == AppOpen::Open {
             self.owned = true;
         }
         if !unmuted {
             self.watching = false;
-            return false;
+            return None;
         }
         if !self.watching {
             self.watching = true;
             self.seen = answers;
-            self.closed = 0;
-            return false;
+            self.missed = 0;
+            return None;
         }
-        if answers != self.seen {
+        let miss = if answers != self.seen {
             self.seen = answers;
             match open {
-                AppOpen::Open => self.closed = 0,
-                AppOpen::Closed => self.closed = self.closed.saturating_add(1),
-                AppOpen::Unknown => {}
+                AppOpen::Open => {
+                    self.missed = 0;
+                    return None;
+                }
+                AppOpen::Closed => AppGone::NoOwner,
+                AppOpen::Unknown => AppGone::NoAnswer,
             }
-            if open != AppOpen::Unknown {
-                self.unanswered = false;
-            }
-        }
-        self.closed >= if self.owned { 2 } else { 1 }
-    }
-
-    /// Whether the journal is to say the bus gave no answer at the last
-    /// look: the first time since it last gave one.
-    fn unanswered(&mut self, open: crate::wake::AppOpen) -> bool {
-        let say = self.watching && open == crate::wake::AppOpen::Unknown && !self.unanswered;
-        self.unanswered |= say;
-        say
+        } else if overdue {
+            AppGone::NoAnswer
+        } else {
+            return None;
+        };
+        self.missed = self.missed.saturating_add(1);
+        (self.missed >= if self.owned { 2 } else { 1 }).then_some(miss)
     }
 }
 
@@ -1116,27 +1131,27 @@ impl Endpoint {
             .then_some(bus)
     }
 
-    /// At a look: the bus name of the app taking its calls, where it has
-    /// left the bus while the call output is unmuted, so the output is to
-    /// be muted.
-    fn call_app_gone(&mut self) -> Option<String> {
+    /// At a look at `now`: where the app taking its calls has left the
+    /// bus while the call output is unmuted, or the bus doesn't answer,
+    /// why the output is to be muted.
+    fn call_app_gone(&mut self, now: std::time::Instant) -> Option<String> {
         let bus = self.call_watch();
         // The count first: an answer counted is then at least as new as
         // the one read, as the check keeps it before counting it.
         let answers = self.call_app.answers();
         let open = self.call_app.get();
-        let gone = self.call_gone.look(bus.is_some(), open, answers);
-        if let Some(bus) = &bus
-            && answers != 0
-            && self.call_gone.unanswered(open)
-        {
-            log(format!(
-                "{}: the session bus didn't say whether dbus:{bus} has an owner; \
-                 its call output stays as it is",
-                self.config.name
-            ));
-        }
-        bus.filter(|_| gone)
+        let overdue = self.call_app.asked() > answers
+            && self
+                .call_checked
+                .is_some_and(|at| now.duration_since(at) >= CALL_APP_CHECK);
+        let gone = self.call_gone.look(bus.is_some(), open, answers, overdue)?;
+        let bus = bus?;
+        Some(match gone {
+            AppGone::NoOwner => format!("dbus:{bus} has no owner"),
+            AppGone::NoAnswer => {
+                format!("the session bus didn't answer whether dbus:{bus} has an owner")
+            }
+        })
     }
 
     /// Mutes its call output in place, the journal saying `because`.
@@ -3495,14 +3510,15 @@ impl Runtime {
     }
 
     /// Mutes an entity's call output, in place and in the file, once the
-    /// app taking its calls has left the session bus while it was unmuted
-    /// ([`CallAppGone`]), asking the bus at each look while it is.
+    /// app taking its calls has left the session bus while it was unmuted,
+    /// or the bus doesn't answer ([`CallAppGone`]), asking the bus at each
+    /// look while it is, where the last check has been answered.
     fn watch_call_apps(&mut self) {
         let now = std::time::Instant::now();
         for index in 0..self.endpoints.len() {
             let endpoint = &mut self.endpoints[index];
-            if let Some(bus) = endpoint.call_app_gone() {
-                endpoint.mute_call(&format!("dbus:{bus} has no owner"));
+            if let Some(because) = endpoint.call_app_gone(now) {
+                endpoint.mute_call(&because);
                 let instance = endpoint.config.instance_at(endpoint.place);
                 if let Some(entry) = self.config.endpoints.get_mut(endpoint.place) {
                     entry.set_call_muted(true);
@@ -3512,9 +3528,10 @@ impl Runtime {
                         entry.set_call_muted(true);
                     }
                 });
-            } else if let Some(bus) = endpoint.call_watch() {
+            } else if let Some(bus) = endpoint.call_watch()
+                && endpoint.call_app.check(&bus)
+            {
                 endpoint.call_checked = Some(now);
-                endpoint.call_app.check(&bus);
             }
         }
     }
@@ -5468,9 +5485,9 @@ impl Runtime {
                 if endpoint
                     .call_checked
                     .is_none_or(|at| now.duration_since(at) >= CALL_APP_CHECK)
+                    && endpoint.call_app.check(&bus)
                 {
                     endpoint.call_checked = Some(now);
-                    endpoint.call_app.check(&bus);
                 }
             }
             atdecc::entity::CallEvent::Ring {
@@ -7960,47 +7977,51 @@ mod tests {
         assert_eq!(said, [(false, false), (true, true), (true, false)]);
     }
 
-    /// Only the bus's new answers since the call output was unmuted count:
-    /// two in a row saying the app's name has no owner mute it, or the
-    /// first where none since the start said it had one; an answer the bus
-    /// didn't give counts as neither, and one saying it has an owner
-    /// starts the count again.
+    /// Only looks since the call output was unmuted count: two misses in
+    /// a row mute it, or the first where no answer since the start said
+    /// the app's name had an owner. A miss is a new answer saying it has
+    /// none, or one the bus couldn't give, or none where a check is
+    /// overdue; a new answer saying it has one starts the count again.
     #[test]
     fn a_call_app_has_gone_after_answers_say_so() {
         use crate::wake::AppOpen::{Closed, Open, Unknown};
-        // Never seen owned: the first new answer with no owner mutes, but
-        // not one from before the output was unmuted.
+        use AppGone::{NoAnswer, NoOwner};
+        // Never seen owned: the first miss mutes, but not an answer from
+        // before the output was unmuted.
         let mut gone = CallAppGone::default();
-        assert!(!gone.look(false, Closed, 1));
-        assert!(!gone.look(true, Closed, 1), "begins watching");
-        assert!(!gone.look(true, Closed, 1), "no new answer");
-        assert!(!gone.look(true, Unknown, 2));
-        assert!(gone.unanswered(Unknown), "said once");
-        assert!(!gone.look(true, Unknown, 2));
-        assert!(!gone.unanswered(Unknown));
-        assert!(gone.look(true, Closed, 3));
-        assert!(!gone.unanswered(Closed));
-        assert!(gone.look(true, Unknown, 4));
-        assert!(gone.unanswered(Unknown), "said again after an answer");
-        // Owned once: two in a row.
+        assert_eq!(gone.look(false, Closed, 1, false), None);
+        assert_eq!(gone.look(true, Closed, 1, true), None, "begins watching");
+        assert_eq!(gone.look(true, Closed, 1, false), None, "nothing new");
+        assert_eq!(gone.look(true, Closed, 2, false), Some(NoOwner));
         let mut gone = CallAppGone::default();
-        assert!(!gone.look(false, Open, 4));
-        assert!(!gone.look(true, Open, 4));
-        assert!(!gone.look(true, Closed, 5));
-        assert!(!gone.look(true, Open, 6), "back: counts again");
-        assert!(!gone.look(true, Closed, 7));
-        assert!(!gone.look(true, Unknown, 8), "neither");
-        assert!(gone.look(true, Closed, 9));
+        assert_eq!(gone.look(true, Unknown, 0, false), None);
+        assert_eq!(gone.look(true, Unknown, 1, false), Some(NoAnswer));
+        let mut gone = CallAppGone::default();
+        assert_eq!(gone.look(true, Unknown, 0, false), None);
+        assert_eq!(gone.look(true, Unknown, 0, true), Some(NoAnswer), "overdue");
+        // Owned once: two misses in a row, of either kind.
+        let mut gone = CallAppGone::default();
+        assert_eq!(gone.look(false, Open, 4, false), None);
+        assert_eq!(gone.look(true, Open, 4, false), None);
+        assert_eq!(gone.look(true, Closed, 5, false), None);
+        assert_eq!(gone.look(true, Open, 6, false), None, "back: counts again");
+        assert_eq!(gone.look(true, Open, 6, true), None, "overdue once");
+        assert_eq!(gone.look(true, Open, 7, false), None, "answered late");
+        assert_eq!(gone.look(true, Closed, 8, false), None);
+        assert_eq!(gone.look(true, Closed, 8, false), None, "nothing new");
+        assert_eq!(gone.look(true, Closed, 8, true), Some(NoAnswer));
         // Muted, it stops watching; unmuted again, it starts afresh.
-        assert!(!gone.look(false, Closed, 9));
-        assert!(!gone.look(true, Closed, 9));
-        assert!(!gone.look(true, Closed, 10));
-        assert!(gone.look(true, Closed, 11));
+        assert_eq!(gone.look(false, Closed, 8, true), None);
+        assert_eq!(gone.look(true, Closed, 8, true), None);
+        assert_eq!(gone.look(true, Unknown, 9, false), None);
+        assert_eq!(gone.look(true, Closed, 10, false), Some(NoOwner));
     }
 
     /// An entity whose call app leaves the bus mid-call has its call
-    /// output muted, saying why, its other outputs as they were; nothing
-    /// is watched while it is muted, or where calls wake no D-Bus app.
+    /// output muted, saying why, its other outputs as they were, and so
+    /// where the bus leaves a check unanswered past the next look;
+    /// nothing is watched while it is muted, or where calls wake no D-Bus
+    /// app.
     #[test]
     fn a_call_output_is_muted_as_its_app_leaves_the_bus() {
         use crate::wake::AppOpen::{Closed, Open};
@@ -8011,6 +8032,7 @@ mod tests {
             unmuted,
             StreamConfig::call_stream(Direction::In),
         ];
+        let now = std::time::Instant::now();
         let mut desk = endpoint(streams.clone());
         assert_eq!(desk.call_watch(), None, "takes no calls");
         desk.config.call = Some(crate::config::CallConfig {
@@ -8019,14 +8041,15 @@ mod tests {
         });
         assert_eq!(desk.call_watch().as_deref(), Some("run.plaa"));
         desk.call_app.answered(Open);
-        assert_eq!(desk.call_app_gone(), None, "begins watching");
+        assert_eq!(desk.call_app_gone(now), None, "begins watching");
         desk.call_app.answered(Open);
-        assert_eq!(desk.call_app_gone(), None);
+        assert_eq!(desk.call_app_gone(now), None);
         desk.call_app.answered(Closed);
-        assert_eq!(desk.call_app_gone(), None, "once");
+        assert_eq!(desk.call_app_gone(now), None, "once");
         desk.call_app.answered(Closed);
-        let bus = desk.call_app_gone().expect("gone");
-        desk.mute_call(&format!("dbus:{bus} has no owner"));
+        let because = desk.call_app_gone(now).expect("gone");
+        assert_eq!(because, "dbus:run.plaa has no owner");
+        desk.mute_call(&because);
         let muted: Vec<bool> = desk.streams[..3]
             .iter()
             .map(|stream| stream.muted)
@@ -8034,7 +8057,20 @@ mod tests {
         assert_eq!(muted, [false, true, false]);
         assert!(desk.config.streams[1].muted);
         assert_eq!(desk.call_watch(), None, "muted");
-        assert_eq!(desk.call_app_gone(), None);
+        assert_eq!(desk.call_app_gone(now), None);
+        // Unmuted again, with the bus hanging on a check.
+        desk.set_muted(&streams, None);
+        assert!(!desk.streams[1].muted);
+        assert_eq!(desk.call_app_gone(now), None, "watches again");
+        desk.call_app.ask();
+        desk.call_checked = Some(now);
+        let later = |seconds| now + std::time::Duration::from_secs(seconds);
+        assert_eq!(desk.call_app_gone(later(1)), None, "not yet overdue");
+        assert_eq!(desk.call_app_gone(later(2)), None, "overdue once");
+        assert_eq!(
+            desk.call_app_gone(later(4)).as_deref(),
+            Some("the session bus didn't answer whether dbus:run.plaa has an owner")
+        );
         // A wake by unit can't be watched.
         let mut endpoint = endpoint(streams);
         endpoint.config.call = Some(crate::config::CallConfig {

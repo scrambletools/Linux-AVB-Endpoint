@@ -124,18 +124,26 @@ pub enum AppOpen {
 }
 
 /// Where an app's [`AppOpen`] is kept, as a thread finds it out, with
-/// how many answers the bus has given, so a new one can be told.
+/// how many answers the bus has given, so a new one can be told, and
+/// how many checks were asked, so one not yet answered can be.
 #[derive(Debug, Clone)]
 pub struct AppWatch {
     open: Arc<AtomicU8>,
     answers: Arc<AtomicU32>,
+    asked: Arc<AtomicU32>,
 }
+
+/// The longest a check of the session bus runs before it is ended,
+/// answering nothing known: past busctl's own two seconds, for a bus
+/// that hangs before busctl's timeout begins.
+const CHECK_LONGEST: Duration = Duration::from_secs(3);
 
 impl Default for AppWatch {
     fn default() -> Self {
         AppWatch {
             open: Arc::new(AtomicU8::new(AppOpen::Unknown as u8)),
             answers: Arc::new(AtomicU32::new(0)),
+            asked: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -154,21 +162,40 @@ impl AppWatch {
         self.answers.load(Ordering::Acquire)
     }
 
+    /// How many checks were asked: one more as each begins.
+    pub fn asked(&self) -> u32 {
+        self.asked.load(Ordering::Acquire)
+    }
+
     /// Keeps `said` as the bus's latest answer, counting it.
     fn answer(open: &AtomicU8, answers: &AtomicU32, said: AppOpen) {
         open.store(said as u8, Ordering::Release);
         answers.fetch_add(1, Ordering::Release);
     }
 
-    /// Keeps `said` as though the bus had answered so.
+    /// Keeps `said` as though a check was asked and the bus answered so.
     #[cfg(test)]
     pub fn answered(&self, said: AppOpen) {
+        self.asked.fetch_add(1, Ordering::Release);
         AppWatch::answer(&self.open, &self.answers, said);
     }
 
+    /// Counts a check as asked, with none run, as though the bus had not
+    /// yet answered it.
+    #[cfg(test)]
+    pub fn ask(&self) {
+        self.asked.fetch_add(1, Ordering::Release);
+    }
+
     /// Asks the session bus on a thread of its own whether `name` has an
-    /// owner, keeping the answer; unknown where the bus doesn't say.
-    pub fn check(&self, name: &str) {
+    /// owner, keeping the answer; unknown where the bus doesn't say, or
+    /// not within [`CHECK_LONGEST`]. Whether it asked: not while the last
+    /// check is still unanswered, so a bus that hangs gathers no threads.
+    pub fn check(&self, name: &str) -> bool {
+        if self.asked() > self.answers() {
+            return false;
+        }
+        self.asked.fetch_add(1, Ordering::Release);
         let open = self.open.clone();
         let answers = self.answers.clone();
         let args = [
@@ -184,17 +211,17 @@ impl AppWatch {
             name,
         ]
         .map(str::to_owned);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("app-open".into())
             .spawn(move || {
                 let answer = Command::new("busctl")
                     .args(&args)
                     .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::null())
-                    .output()
+                    .spawn()
                     .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+                    .and_then(|child| output_within(child, CHECK_LONGEST));
                 let said = match answer.as_deref() {
                     Some("b true") => AppOpen::Open,
                     Some("b false") => AppOpen::Closed,
@@ -202,6 +229,35 @@ impl AppWatch {
                 };
                 AppWatch::answer(&open, &answers, said);
             });
+        if spawned.is_err() {
+            AppWatch::answer(&self.open, &self.answers, AppOpen::Unknown);
+        }
+        true
+    }
+}
+
+/// What `child` wrote, trimmed, where it ended well within `longest`;
+/// ended where it runs longer.
+fn output_within(mut child: std::process::Child, longest: Duration) -> Option<String> {
+    let until = Instant::now() + longest;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    std::io::Read::read_to_string(&mut stdout, &mut out).ok()?;
+                }
+                return status.success().then(|| out.trim().to_owned());
+            }
+            Ok(None) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 
@@ -325,6 +381,42 @@ impl Waker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check's busctl is ended where it runs too long, answering
+    /// nothing; only what one that ended well wrote is its answer.
+    #[test]
+    fn a_check_that_hangs_is_ended() {
+        let run = |script: &str| {
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("sh")
+        };
+        let longest = Duration::from_secs(5);
+        assert_eq!(
+            output_within(run("echo ' b true '"), longest).as_deref(),
+            Some("b true")
+        );
+        assert_eq!(output_within(run("echo b true; exit 1"), longest), None);
+        let began = Instant::now();
+        assert_eq!(
+            output_within(run("exec sleep 10"), Duration::from_millis(100)),
+            None
+        );
+        assert!(began.elapsed() < longest);
+    }
+
+    /// No check is asked while the last is unanswered.
+    #[test]
+    fn a_check_waits_for_the_last_answer() {
+        let watch = AppWatch::default();
+        watch.ask();
+        assert!(!watch.check("run.plaa"));
+        assert_eq!(watch.asked(), 1);
+        AppWatch::answer(&watch.open, &watch.answers, AppOpen::Open);
+        assert_eq!((watch.asked(), watch.answers()), (1, 1));
+    }
 
     #[test]
     fn a_wake_is_a_bus_name_or_a_service() {

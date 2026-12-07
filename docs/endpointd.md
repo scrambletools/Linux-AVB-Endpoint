@@ -866,14 +866,19 @@ call = true
   app unmutes it for an answered call and mutes it as the call ends.
   Should the app die mid-call, the daemon mutes it: while it is
   unmuted, the daemon asks the session bus every 2 s whether the call's
-  `wake` name has an owner, and once two answers in a row say none, or
-  the first where none since the daemon started said it had one, it
-  mutes the output in place and writes `muted = true` into the file,
+  `wake` name has an owner, and once two looks in a row find none, or
+  the first where no answer since the daemon started said it had one,
+  it mutes the output in place and writes `muted = true` into the file,
   the journal saying "<entity> Call: muted, dbus:<name> has no owner".
-  The daemon never unmutes it. A check the bus doesn't answer leaves it
-  as it is, the journal saying so the first time. The daemon goes by
-  the `wake` name alone, so it is to be owned by the app taking that
-  entity's calls and by no other.
+  A check the bus doesn't answer counts the same (John 2026-12-07): one
+  that fails, or one still unanswered at the next look, the journal
+  then saying "<entity> Call: muted, the session bus didn't answer
+  whether dbus:<name> has an owner". A check is ended after 3 s, and no
+  new one asked until the last has ended. The daemon never unmutes it.
+  The app may unmute it again once it owns its name; where the bus
+  still finds no owner, or doesn't answer, the daemon mutes it again
+  within about 6 s. The daemon goes by the `wake` name alone, so it is
+  to be owned by the app taking that entity's calls and by no other.
 - **Sound with pictures:** the call output stamps its frames back toward
   when the microphone captured them, as far as its max transit time
   leaves room (12 ms in class B less 5 ms), and the status says how long

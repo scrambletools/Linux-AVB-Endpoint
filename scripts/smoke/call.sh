@@ -12,9 +12,10 @@
 # file, and its call input given a least delay, each of which the daemon
 # takes in place, the entity going on. Unmuted again, the output is muted
 # by the daemon itself, in place and in the file, once the stub says the
-# app's bus name has no owner, as when the app dies mid-call. Then `call`
-# is taken out of the file, and the caller probes until the entity says
-# it takes no calls.
+# app's bus name has no owner, as when the app dies mid-call, and once
+# more where the stub hangs, as a bus that doesn't answer. Then `call` is
+# taken out of the file, and the caller probes until the entity says it
+# takes no calls.
 #
 #   scripts/smoke/call.sh [target folder]
 #
@@ -38,7 +39,8 @@ work=/mnt
 mkdir -p "$work/stub" "$work/data/avb-endpointd/models" "$work/config/avb-endpointd" "$work/run"
 chmod 700 "$work/run"
 # busctl says what it was asked, and whether the app's bus name has an
-# owner as $work/owner says. Anything else fails, as RealtimeKit, which
+# owner as $work/owner says, or hangs where it says "hang". Anything else
+# fails, as RealtimeKit, which
 # avb-stream asks through it, would raise a stream thread over the
 # computer's own audio.
 echo "b true" >"$work/owner"
@@ -46,7 +48,7 @@ cat >"$work/stub/busctl" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >>$work/busctl.log
 case "\$*" in
-*NameHasOwner*) cat $work/owner ;;
+*NameHasOwner*) [ "\$(cat $work/owner)" = hang ] && exec sleep 30; cat $work/owner ;;
 *ActivateAction*) ;;
 *) exit 1 ;;
 esac
@@ -208,6 +210,36 @@ if [ "$failed" -eq 0 ]; then
     fi
 fi
 
+# The bus hanging mid-call: unmuted in the file again, the output is
+# muted again by the daemon once a check goes unanswered past two looks.
+if [ "$failed" -eq 0 ]; then
+    echo hang >"$work/owner"
+    sed '/^muted = true$/d' "$config" >"$config.new" && mv "$config.new" "$config"
+    for i in $(seq 1 20); do
+        [ "$(grep -cF "Callee Call: unmuted" "$work/v1.log")" = 2 ] && break
+        sleep 0.25
+    done
+    if [ "$(grep -cF "Callee Call: unmuted" "$work/v1.log")" != 2 ]; then
+        echo "FAIL: v1's log does not say the call output is unmuted again"
+        failed=1
+    fi
+    # A look to begin, one finding the check overdue, one more after it.
+    said="Callee Call: muted, the session bus didn't answer whether dbus:run.plaa has an owner"
+    for i in $(seq 1 48); do
+        grep -qF "$said" "$work/v1.log" && break
+        sleep 0.25
+    done
+    if ! grep -qF "$said" "$work/v1.log"; then
+        echo "FAIL: v1's log does not say the daemon muted the call output for a bus that hangs"
+        failed=1
+    fi
+    if ! grep -q '^muted = true$' "$config"; then
+        echo "FAIL: the daemon did not write the call output muted into the file again"
+        failed=1
+    fi
+    echo "b true" >"$work/owner"
+fi
+
 # Calls off, in place.
 if [ "$failed" -eq 0 ]; then
     # As the daemon writes the file back, `call` is a table of its own;
@@ -242,4 +274,4 @@ echo "== v1's log"
 grep -E 'call' "$work/v1.log"
 echo "ok: an entity took calls: it answered Probe and Ring, woke its app once with the call,"
 echo "ok: muted its call output and took its input's least delay in place, muted the output itself"
-echo "ok: once its app left the bus, and took no calls once the file said so"
+echo "ok: once its app left the bus and once the bus hung, and took no calls once the file said so"
