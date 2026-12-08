@@ -1100,10 +1100,21 @@ Two modes for each interface, in its file:
   the device also talks or not, as an interface or an amp with a
   monitor output does.
   - **This computer's own entities are left out:** the daemon's,
-    triib's, and any other advertised from this MAC. A sink into one
-    would play into a local listener whose recording device another app
-    may play back, a loop, and the desktop's own entities would fill
-    every sound menu. A person who wants one pins it.
+    triib's, and any other advertised from one of this computer's
+    network cards, the other daemon's among them where a second card is
+    on the same network. A sink into one would play into a local
+    listener whose recording device another app may play back, a loop,
+    and the desktop's own entities would fill every sound menu. A person
+    who wants one pins it.
+    - A card is an interface in `/sys/class/net` with a device behind
+      it, read again every 10 s. A veth, bridge or tunnel is none: what
+      is at a veth's other end or behind a VM's tap is another computer
+      on the network, as the smoke tests' two daemons are to each other.
+    - Before 0.5.0 only the daemon's own interface counted, so two
+      daemons on two cards each listed the other's entities, and with
+      both in "all" mode every device on the network showed twice
+      (2026-12-08). One of two such daemons in "pinned" mode leaves the
+      sinks to the other.
   - An idle sink costs the network nothing: no talker, reservation or
     bandwidth until an app plays into it. Ten speakers are ten PipeWire
     nodes.
@@ -1225,9 +1236,12 @@ count, such as a 6-channel amp input, connects as it is set (the user,
   - one per compatible input or output, not one per device, as a sink
     across several inputs would split channels the pools don't, and an
     amp with several inputs is where a person wants to choose; the
-    description is "<device name> <stream name>", or the device's name
-    alone where it has one compatible stream that way, as most home
-    speakers do;
+    description is "<device name> <stream name>", the stream's name its
+    own or else its localized description, as a MOTU 8D names its four
+    inputs only there ("8D Input Stream 1"; before 0.5.0 all four read
+    "8D"). A stream with neither is numbered from 1 where the device has
+    several that way ("<device name> Input 2"), and takes the device's
+    name alone where it is the only one, as most home speakers are;
   - `node.network = true`, and a low session priority, so WirePlumber
     never makes one the default and desktop sounds never reserve on the
     network; the default entity's own devices take the same;

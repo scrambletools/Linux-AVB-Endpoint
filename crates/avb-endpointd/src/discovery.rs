@@ -3,8 +3,12 @@
 //! (`FF-FC`): it finds the other devices on the network and reads their
 //! stream inputs and outputs, for the network devices. It advertises no
 //! entity of its own, so nothing new shows in controllers' lists, and it
-//! reads no entity advertised from this computer's address, as this
-//! computer's own entities get no network device.
+//! lists no entity advertised from one of this computer's network cards,
+//! as this computer's own entities get no network device: not the other
+//! daemon's on a second card on the same network, either.
+
+use std::path::Path;
+use std::time::Duration;
 
 use atdecc::controller::{CommandId, Config, Controller, Event, Outcome};
 use atdecc::descriptor::DescriptorType;
@@ -32,11 +36,24 @@ pub struct FoundCamera {
 /// The instance octet of the daemon's controller.
 pub const CONTROLLER_INSTANCE: u8 = 0xfb;
 
+/// Where Linux lists the computer's network interfaces.
+const NET: &str = "/sys/class/net";
+
+/// How often the daemon reads this computer's network cards again, for a
+/// card plugged in after it started.
+const CARDS_EVERY: Duration = Duration::from_secs(10);
+
 /// The controller, and whether what it knows of the network changed since
 /// the daemon last asked.
 pub struct Discovery {
     controller: Controller,
     mac: MacAddress,
+    /// The addresses of this computer's network cards, read from
+    /// `/sys/class/net`: entities advertised from any of them, or from
+    /// `mac`, are this computer's own.
+    cards: Vec<MacAddress>,
+    /// When to read the cards again.
+    cards_due: Option<Instant>,
     changed: bool,
     buffer: Vec<u8>,
     /// The commands the daemon asked for that finished, and how.
@@ -68,6 +85,8 @@ impl Discovery {
         Discovery {
             controller,
             mac,
+            cards: cards(Path::new(NET)),
+            cards_due: None,
             changed: true,
             buffer: vec![0; 1500],
             finished: Vec::new(),
@@ -82,6 +101,24 @@ impl Discovery {
     pub fn handle_timeout(&mut self, now: Instant) {
         self.controller.handle_timeout(now);
         self.take_events();
+        match self.cards_due {
+            None => self.cards_due = Some(now + CARDS_EVERY),
+            Some(due) if now >= due => {
+                self.cards_due = Some(now + CARDS_EVERY);
+                let cards = cards(Path::new(NET));
+                if cards != self.cards {
+                    self.cards = cards;
+                    self.changed = true;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Whether `mac` is this computer's: its interface's own, or another
+    /// of its network cards'.
+    fn is_local(&self, mac: MacAddress) -> bool {
+        mac == self.mac || self.cards.contains(&mac)
     }
 
     pub fn poll_timeout(&self) -> Option<Instant> {
@@ -178,7 +215,7 @@ impl Discovery {
     pub fn found(&self, pool: &[(EntityId, u16)]) -> Vec<FoundStream> {
         let mut found = Vec::new();
         for entity in self.controller.entities() {
-            if entity.mac == self.mac {
+            if self.is_local(entity.mac) {
                 continue;
             }
             let id = entity.entity_id();
@@ -193,6 +230,11 @@ impl Discovery {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("0x{:016x}", id.0));
             for input in [true, false] {
+                let several = model
+                    .streams(input)
+                    .filter(|descriptor| !descriptor.is_media_clock())
+                    .count()
+                    > 1;
                 for descriptor in model.streams(input) {
                     if descriptor.is_media_clock() || (daemon && is_pool(descriptor.object_name)) {
                         continue;
@@ -227,11 +269,13 @@ impl Discovery {
                         None
                     };
                     let busy = is_busy(bound_to, pool);
-                    let name = if descriptor.object_name.is_empty() {
-                        device.clone()
-                    } else {
-                        format!("{device} {}", descriptor.object_name)
-                    };
+                    let name = stream_name(
+                        &device,
+                        descriptor.object_name,
+                        model.localized(descriptor.localized_description),
+                        (input, index),
+                        several,
+                    );
                     found.push(FoundStream {
                         stream,
                         name,
@@ -255,7 +299,7 @@ impl Discovery {
     pub fn cameras(&self) -> Vec<FoundCamera> {
         let mut cameras = Vec::new();
         for entity in self.controller.entities() {
-            if entity.mac == self.mac {
+            if self.is_local(entity.mac) {
                 continue;
             }
             let id = entity.entity_id();
@@ -279,15 +323,13 @@ impl Discovery {
                     .stream_info(DescriptorType::STREAM_OUTPUT, index)
                     .map(|info| info.stream_format)
                     .unwrap_or(descriptor.current_format);
-                // Its own name, else its localized description, as many
-                // devices name their streams only there.
-                let stream_name = Some(descriptor.object_name)
-                    .filter(|name| !name.is_empty())
-                    .or_else(|| model.localized(descriptor.localized_description));
-                let name = match stream_name {
-                    Some(stream_name) => format!("{device} {stream_name}"),
-                    None => device.clone(),
-                };
+                let name = stream_name(
+                    &device,
+                    descriptor.object_name,
+                    model.localized(descriptor.localized_description),
+                    (false, index),
+                    false,
+                );
                 cameras.push(FoundCamera {
                     stream: RemoteStream::source(id, index),
                     name,
@@ -297,6 +339,51 @@ impl Discovery {
             }
         }
         cameras
+    }
+}
+
+/// The addresses of the network cards `net` lists, as `/sys/class/net`
+/// does: each interface with a device behind it. A veth, a bridge or a
+/// tunnel has none, and what is at a veth's other end or behind a VM's
+/// tap is another computer on the network. None where there is no such
+/// folder, as off Linux.
+fn cards(net: &Path) -> Vec<MacAddress> {
+    let Ok(interfaces) = std::fs::read_dir(net) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<MacAddress> = interfaces
+        .flatten()
+        .map(|interface| interface.path())
+        .filter(|path| path.join("device").exists())
+        .filter_map(|path| std::fs::read_to_string(path.join("address")).ok())
+        .filter_map(|address| address.trim().parse().ok())
+        .collect();
+    cards.sort_unstable();
+    cards.dedup();
+    cards
+}
+
+/// What a stream's device is called: the device's name and the stream's
+/// own, else the stream's localized description, as many devices name
+/// their streams only there (a MOTU 8D's "Input Stream 1"). A stream with
+/// neither takes its number where the device has `several` that way, so
+/// its devices don't all read alike, and the device's name alone where
+/// it is the only one. `stream` is whether it is an input, and its index.
+fn stream_name(
+    device: &str,
+    own: &str,
+    localized: Option<&str>,
+    stream: (bool, u16),
+    several: bool,
+) -> String {
+    let (input, index) = stream;
+    match Some(own).filter(|name| !name.is_empty()).or(localized) {
+        Some(name) => format!("{device} {name}"),
+        None if several => {
+            let way = if input { "Input" } else { "Output" };
+            format!("{device} {way} {}", u32::from(index) + 1)
+        }
+        None => device.to_owned(),
     }
 }
 
@@ -320,6 +407,58 @@ fn is_pool(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_computers_cards_are_the_interfaces_with_a_device() {
+        let net = std::env::temp_dir().join(format!("avb-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&net);
+        let interface = |name: &str, address: &str, card: bool| {
+            let path = net.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("address"), format!("{address}\n")).unwrap();
+            if card {
+                std::fs::create_dir(path.join("device")).unwrap();
+            }
+        };
+        // Two cards on one network, as a desktop with two daemons has.
+        interface("enp6s0", "a0:10:a3:a8:11:40", true);
+        interface("enp5s0", "a0:10:a3:a8:11:3f", true);
+        // Neither a veth, whose other end is another computer, nor the
+        // loopback, nor a tunnel without an address.
+        interface("v0", "2a:b1:f8:2b:bd:f7", false);
+        interface("lo", "00:00:00:00:00:00", false);
+        interface("tailscale0", "", false);
+        assert_eq!(
+            cards(&net),
+            [
+                MacAddress([0xa0, 0x10, 0xa3, 0xa8, 0x11, 0x3f]),
+                MacAddress([0xa0, 0x10, 0xa3, 0xa8, 0x11, 0x40]),
+            ]
+        );
+        std::fs::remove_dir_all(&net).unwrap();
+        assert!(cards(&net).is_empty());
+    }
+
+    #[test]
+    fn streams_named_only_in_their_localized_strings_read_apart() {
+        // A MOTU 8D names its four inputs only in localized strings.
+        assert_eq!(
+            stream_name("8D", "", Some("Input Stream 3"), (true, 2), true),
+            "8D Input Stream 3"
+        );
+        assert_eq!(
+            stream_name("brain", "Listen", Some("Other"), (true, 0), false),
+            "brain Listen"
+        );
+        // With no name at all, numbered where there are several that way,
+        // from 1 as a person counts.
+        assert_eq!(stream_name("8D", "", None, (true, 3), true), "8D Input 4");
+        assert_eq!(stream_name("8D", "", None, (false, 0), true), "8D Output 1");
+        assert_eq!(
+            stream_name("Mac mini", "", None, (true, 0), false),
+            "Mac mini"
+        );
+    }
 
     #[test]
     fn another_daemons_pool_streams_are_told_apart() {
