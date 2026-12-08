@@ -14,10 +14,10 @@ readme = "README.md"
 # git-ignored .cargo/avb-local.toml can point them at a checkout (see
 # README.md).
 atdecc = { version = "0.3.1", default-features = false }
-avb-mrp = { version = "0.1.6", default-features = false }
-avb-net = { version = "0.1.6", default-features = false }
-avb-stream = "0.5.0"
-avb-pipewire = { path = "crates/avb-pipewire", version = "0.3.1" }
+avb-mrp = { version = "0.1.8", default-features = false }
+avb-net = { version = "0.1.7", default-features = false }
+avb-stream = "0.6.0"
+avb-pipewire = { path = "crates/avb-pipewire", version = "0.4.0" }
 # In its own repository, scrambletools/gptp.
 gptp = { version = "0.3", default-features = false }
 
@@ -26,14 +26,3 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-
-# atdecc 0.3.1, whose entities say VIDEO_SINK for video inputs and take
-# calls (atdecc::call), and avb-stream's muting, are on scrambletools/avb
-# main but not yet on crates.io: until they are released, the avb crates
-# come from that commit, all four, so there is one of each. The 0.4.1
-# packages are built with this; it comes out once those are released.
-[patch.crates-io]
-atdecc = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }
-avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }
-avb-net = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }
-avb-stream = { git = "https://github.com/scrambletools/avb", rev = "898308854f5fc01784ffb2504338937b07482f54" }

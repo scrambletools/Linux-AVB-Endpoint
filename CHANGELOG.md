@@ -4,6 +4,41 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.5.0] (2026-12-08)
+
+The daemon is 0.4.1's with two fixes to the network devices, and its
+crates are on crates.io again.
+
+### Fixes
+
+- A computer with two daemons, one on each of two network cards on the
+  same network, listed every device on the network twice, once from
+  each daemon, and each daemon listed the other's entities as network
+  devices. A daemon now leaves out the entities of every network card
+  on the computer, not only its own interface's. With two such daemons,
+  set one to `destinations = "pinned"` to leave the sinks to the other.
+- A device that names its streams only in its localized strings, as a
+  MOTU 8D does, showed each stream under the device's name alone, so
+  the 8D's four inputs all read "8D". They now read "8D Input Stream 1"
+  to "8D Input Stream 4". A stream with no name at all is numbered
+  where its device has several.
+
+### Crates
+
+- avb-endpointd 0.5.0 and avb-pipewire 0.4.0 are on crates.io, with
+  everything 0.4.1's packages brought. Since 0.4.0 the library's
+  configuration and status structs gained public fields, for video,
+  cameras, wake, dumps and calls, so code that builds one field by
+  field needs the new ones, hence 0.5.0 rather than 0.4.2.
+- avb-pipewire 0.4.0 hands out avb-stream 0.6.0's SharedBuffer, and
+  adds the cameras' VirtualCamera.
+- The avb crates come from crates.io: atdecc 0.3.1, avb-mrp 0.1.8,
+  avb-net 0.1.7 and avb-stream 0.6.0, the same code 0.4.1 was built
+  with from git. Building from source no longer fetches from
+  github.com.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.4.1...avb-endpointd-v0.5.0
+
 ## [0.4.1] (2026-12-07)
 
 Everything new is off by default: a daemon with 0.4.0's settings runs
