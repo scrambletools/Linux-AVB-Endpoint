@@ -1236,12 +1236,16 @@ count, such as a 6-channel amp input, connects as it is set (the user,
   - one per compatible input or output, not one per device, as a sink
     across several inputs would split channels the pools don't, and an
     amp with several inputs is where a person wants to choose; the
-    description is "<device name> <stream name>", the stream's name its
-    own or else its localized description, as a MOTU 8D names its four
-    inputs only there ("8D Input Stream 1"; before 0.5.0 all four read
-    "8D"). A stream with neither is numbered from 1 where the device has
-    several that way ("<device name> Input 2"), and takes the device's
-    name alone where it is the only one, as most home speakers are;
+    description is "<device name> <stream name>". A stream with no name
+    of its own is numbered from 1 where the device has several that way,
+    as a MOTU 8D's four inputs ("8D Input 1" to "8D Input 4"; before
+    0.5.0 all four read "8D"), and takes the device's name alone where it
+    is the only one, as most home speakers are. Not its localized
+    description, as cameras take: a device's strings come after its
+    streams, and a PipeWire device keeps the name it was made with, so
+    the name would depend on which came first, and a speaker of one
+    stream would read "<device name> Audio Stream In" (the 0.5.0 bench
+    swap, 2026-12-08);
   - `node.network = true`, and a low session priority, so WirePlumber
     never makes one the default and desktop sounds never reserve on the
     network; the default entity's own devices take the same;

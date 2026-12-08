@@ -269,13 +269,8 @@ impl Discovery {
                         None
                     };
                     let busy = is_busy(bound_to, pool);
-                    let name = stream_name(
-                        &device,
-                        descriptor.object_name,
-                        model.localized(descriptor.localized_description),
-                        (input, index),
-                        several,
-                    );
+                    let name =
+                        stream_name(&device, descriptor.object_name, (input, index), several);
                     found.push(FoundStream {
                         stream,
                         name,
@@ -323,13 +318,15 @@ impl Discovery {
                     .stream_info(DescriptorType::STREAM_OUTPUT, index)
                     .map(|info| info.stream_format)
                     .unwrap_or(descriptor.current_format);
-                let name = stream_name(
-                    &device,
-                    descriptor.object_name,
-                    model.localized(descriptor.localized_description),
-                    (false, index),
-                    false,
-                );
+                // Its own name, else its localized description, as many
+                // devices name their streams only there.
+                let stream_name = Some(descriptor.object_name)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| model.localized(descriptor.localized_description));
+                let name = match stream_name {
+                    Some(stream_name) => format!("{device} {stream_name}"),
+                    None => device.clone(),
+                };
                 cameras.push(FoundCamera {
                     stream: RemoteStream::source(id, index),
                     name,
@@ -364,26 +361,24 @@ fn cards(net: &Path) -> Vec<MacAddress> {
 }
 
 /// What a stream's device is called: the device's name and the stream's
-/// own, else the stream's localized description, as many devices name
-/// their streams only there (a MOTU 8D's "Input Stream 1"). A stream with
-/// neither takes its number where the device has `several` that way, so
-/// its devices don't all read alike, and the device's name alone where
-/// it is the only one. `stream` is whether it is an input, and its index.
-fn stream_name(
-    device: &str,
-    own: &str,
-    localized: Option<&str>,
-    stream: (bool, u16),
-    several: bool,
-) -> String {
+/// own. A stream without one takes its number where the device has
+/// `several` that way, so its devices don't all read alike (a MOTU 8D's
+/// four inputs), and the device's name alone where it is the only one.
+/// `stream` is whether it is an input, and its index.
+///
+/// Not the localized description, as cameras take: a device's strings
+/// come after its streams, and a PipeWire device keeps the name it was
+/// made with, so it would depend on which came first, and a speaker of
+/// one stream would read "<device> Audio Stream In" (2026-12-08).
+fn stream_name(device: &str, own: &str, stream: (bool, u16), several: bool) -> String {
     let (input, index) = stream;
-    match Some(own).filter(|name| !name.is_empty()).or(localized) {
-        Some(name) => format!("{device} {name}"),
-        None if several => {
-            let way = if input { "Input" } else { "Output" };
-            format!("{device} {way} {}", u32::from(index) + 1)
-        }
-        None => device.to_owned(),
+    if !own.is_empty() {
+        format!("{device} {own}")
+    } else if several {
+        let way = if input { "Input" } else { "Output" };
+        format!("{device} {way} {}", u32::from(index) + 1)
+    } else {
+        device.to_owned()
     }
 }
 
@@ -440,24 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn streams_named_only_in_their_localized_strings_read_apart() {
-        // A MOTU 8D names its four inputs only in localized strings.
+    fn unnamed_streams_of_one_device_read_apart() {
+        // A stream's own name, as before.
         assert_eq!(
-            stream_name("8D", "", Some("Input Stream 3"), (true, 2), true),
-            "8D Input Stream 3"
-        );
-        assert_eq!(
-            stream_name("brain", "Listen", Some("Other"), (true, 0), false),
+            stream_name("brain", "Listen", (true, 0), false),
             "brain Listen"
         );
-        // With no name at all, numbered where there are several that way,
-        // from 1 as a person counts.
-        assert_eq!(stream_name("8D", "", None, (true, 3), true), "8D Input 4");
-        assert_eq!(stream_name("8D", "", None, (false, 0), true), "8D Output 1");
-        assert_eq!(
-            stream_name("Mac mini", "", None, (true, 0), false),
-            "Mac mini"
-        );
+        // A MOTU 8D's four inputs have none: numbered from 1, as a person
+        // counts, where there are several that way.
+        assert_eq!(stream_name("8D", "", (true, 3), true), "8D Input 4");
+        assert_eq!(stream_name("8D", "", (false, 0), true), "8D Output 1");
+        // The only one that way: the device's name alone, as before.
+        assert_eq!(stream_name("Synthia", "", (true, 0), false), "Synthia");
     }
 
     #[test]

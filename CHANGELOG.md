@@ -17,11 +17,10 @@ crates are on crates.io again.
   devices. A daemon now leaves out the entities of every network card
   on the computer, not only its own interface's. With two such daemons,
   set one to `destinations = "pinned"` to leave the sinks to the other.
-- A device that names its streams only in its localized strings, as a
-  MOTU 8D does, showed each stream under the device's name alone, so
-  the 8D's four inputs all read "8D". They now read "8D Input Stream 1"
-  to "8D Input Stream 4". A stream with no name at all is numbered
-  where its device has several.
+- A device with several streams that have no names of their own, as a
+  MOTU 8D's four inputs, showed each under the device's name alone, so
+  they all read "8D". They now read "8D Input 1" to "8D Input 4". A
+  device with one such stream keeps its name alone, as before.
 
 ### Crates
 
