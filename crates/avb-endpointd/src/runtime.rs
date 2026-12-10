@@ -391,6 +391,19 @@ impl Retired {
             .map_or((self.generation, true), |generation| (generation, false))
     }
 
+    /// When a stream going on under `generation` in this place may
+    /// declare: at once under the place's last stream ID, which it
+    /// declares just as before; under another, `REDECLARE` after the last
+    /// was withdrawn. A bridge holds a withdrawn stream ID, and its
+    /// destination address, which follows the place, for a while after
+    /// its Leave: the PreSonus switch held one 1.2 s and failed the
+    /// stream declared under the next ID meanwhile as using that address
+    /// (code 5), for as long as it stayed declared (2026-12-10).
+    fn declare_after(&self, generation: u8, since: Duration) -> Option<Duration> {
+        (generation != self.generation)
+            .then(|| self.given_up[usize::from(self.generation)].unwrap_or(since) + REDECLARE)
+    }
+
     /// Whether a bridge may still hold anything of it.
     fn lasts(&self, since: Duration) -> bool {
         self.given_up
@@ -398,6 +411,16 @@ impl Retired {
             .flatten()
             .any(|&at| since < at + GROWN_MOST)
     }
+}
+
+/// When an output a change to the file made or carried on declares: now,
+/// or later where it was waiting already for a bridge to let an old
+/// declaration go. Each change made every output declare at once, so plaa
+/// writing the file again a second after moving a stream had the moved
+/// one declared before the bridge let its place's old one go, and the
+/// PreSonus failed it with code 5 (2026-12-10).
+fn declare_now_or_later(waiting: Option<Duration>, since: Duration) -> Option<Duration> {
+    Some(waiting.map_or(since, |at| at.max(since)))
 }
 
 /// A talker output: its endpoint, and its index there.
@@ -2348,7 +2371,7 @@ impl Runtime {
                     endpoint
                         .entity
                         .set_output_destination(index as u16, address);
-                    output.redeclare_at = Some(since);
+                    output.redeclare_at = declare_now_or_later(output.redeclare_at, since);
                 }
             }
             endpoint.begin(now);
@@ -4541,13 +4564,18 @@ impl Runtime {
                     "{name}: another stream went away from its place lately, \
                      so it waits for the bridge to let that one go"
                 ));
+            } else if let Some(after) = retired.declare_after(generation, since) {
+                output.redeclare_at = output.redeclare_at.map(|at| at.max(after));
             }
             let id = stream_generation(stream_id, generation);
             if id != stream_id {
                 self.endpoints[out.0].entity.set_output_stream_id(out.1, id);
+            }
+            if generation != retired.generation {
                 moved = true;
                 log(format!(
-                    "{name}: another stream went away from its place lately, so it goes on as stream {id}"
+                    "{name}: another stream went away from its place lately, \
+                     so it goes on as stream {id} once the bridge lets that one go"
                 ));
             }
         }
@@ -7843,7 +7871,9 @@ mod tests {
     /// moments before, as plaa's call output took a pool output's index:
     /// one asking for anything else goes on under another of the index's
     /// stream IDs, one asking for the same under the old one, and one that
-    /// finds every other given up lately waits for the bridge.
+    /// finds every other given up lately waits for the bridge. Under
+    /// another ID it declares only once the bridge has let the last go,
+    /// with the destination address the place keeps.
     #[test]
     fn a_new_stream_in_a_lately_retired_place_takes_another_stream_id() {
         let declared = |max_frame_size: u16, priority: u8| TalkerDeclaration {
@@ -7910,6 +7940,26 @@ mod tests {
             ..churned
         };
         assert_eq!(after.next_for(&call, since), (0, false));
+        // Under the place's last ID at once; under another, its first
+        // included, once the last ID's Leave has gone through the bridge.
+        assert_eq!(retired.declare_after(0, since), None);
+        assert_eq!(
+            retired.declare_after(1, since + Duration::from_secs(1)),
+            Some(since + REDECLARE)
+        );
+        assert_eq!(after.declare_after(0, since), Some(since + REDECLARE));
+        assert_eq!(after.declare_after(1, since), None);
+        // Another change to the file meanwhile keeps the wait.
+        let waiting = Some(since + REDECLARE);
+        assert_eq!(
+            declare_now_or_later(waiting, since + Duration::from_secs(1)),
+            waiting
+        );
+        assert_eq!(
+            declare_now_or_later(waiting, since + GROWN_MOST),
+            Some(since + GROWN_MOST)
+        );
+        assert_eq!(declare_now_or_later(None, since), Some(since));
         // Kept only while a bridge may hold it.
         assert!(retired.lasts(since + GROWN_MOST - Duration::from_millis(1)));
         assert!(!retired.lasts(since + GROWN_MOST));

@@ -1308,8 +1308,14 @@ count, such as a 6-channel amp input, connects as it is set (the user,
     where it asks a bridge for just what that one did; else under the
     next of the index's four stream IDs not given up in that time; else,
     every other given up lately, under the old one's once the bridge
-    let it go, as a changed reservation waits. The daemon keeps this
-    only while it runs: one restarted onto a file whose outputs moved
+    let it go, as a changed reservation waits. Under another stream ID
+    it declares 2 s after the old one was withdrawn: it keeps the
+    index's destination address, and a bridge holds the old stream ID,
+    with that address, a while after its Leave. The PreSonus held one
+    1.2 s and failed the stream declared under the next ID meanwhile
+    with code 5 ("Destination address already in use") for as long as
+    it stayed declared (2026-12-10). The daemon keeps all this only
+    while it runs: one restarted onto a file whose outputs moved
     declares them at once, as before.
   - **Releasing:** after the last app stream unlinks, and 30 s more, the
     daemon disconnects, so pauses, seeks and track changes don't cost an

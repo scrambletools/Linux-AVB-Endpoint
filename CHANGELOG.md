@@ -30,13 +30,19 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   Failed, code 16) for as long as it stayed declared, so a call's voice
   never reached the other side. Such a stream now goes on under another
   of its place's stream IDs, unless it asks for just what the old one
-  did.
+  did, and declares it 2 s after the old one was withdrawn: the stream
+  keeps its place's destination address, which a bridge holds for the
+  old stream ID a while after it leaves, and the PreSonus failed a new
+  stream ID declared meanwhile as using that address (code 5).
 - An input listening to a stream on another VLAN than 2 now declares
   that VLAN through MVRP while it listens, so a bridge passes the stream
   on to this computer (AVB Core CORE-21). Streams on VLAN 2, the SR
   classes' own, need nothing more: the daemon declares VLAN 2 anyway.
 - A talker carried through a change to the file, under the second or a
   later of its stream IDs, told controllers the first.
+- A change to the file had every talker declare at once, even one still
+  waiting for a bridge to let its old declaration go, as for 2 s after
+  its format changed. It now keeps waiting.
 
 ## [0.5.0] (2026-12-08)
 
