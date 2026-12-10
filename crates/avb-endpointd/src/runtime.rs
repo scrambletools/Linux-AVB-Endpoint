@@ -3589,10 +3589,15 @@ impl Runtime {
         streams.truncate(endpoint.configured);
         let instance = endpoint.config.instance_at(endpoint.place);
         let place = endpoint.place;
+        let defaults = self
+            .config
+            .endpoints
+            .get(place)
+            .is_some_and(|entry| entry.streams.is_empty());
         let keep = |entry: &mut EndpointConfig| {
             let before = entry.clone();
             entry.name.clone_from(&name);
-            entry.streams.clone_from(&streams);
+            entry.keep_controller_settings(&streams, defaults);
             *entry != before
         };
         let Some(entry) = self.config.endpoints.get_mut(place) else {

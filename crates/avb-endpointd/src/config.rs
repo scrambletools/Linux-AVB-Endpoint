@@ -434,6 +434,19 @@ impl StreamConfig {
         }
     }
 
+    /// Takes the settings a controller gives a stream from `kept`.
+    fn keep_controller_settings(&mut self, kept: &StreamConfig) {
+        self.format.clone_from(&kept.format);
+        match self.direction {
+            Direction::Out => self.transit = kept.transit,
+            Direction::In => {
+                self.clock_source = kept.clock_source;
+                self.mappings.clone_from(&kept.mappings);
+                self.bound.clone_from(&kept.bound);
+            }
+        }
+    }
+
     /// A new media clock stream of `direction`.
     pub fn clock(direction: Direction) -> Self {
         StreamConfig {
@@ -820,6 +833,30 @@ impl EndpointConfig {
                 StreamConfig::new(Direction::Out),
                 StreamConfig::new(Direction::In),
             ],
+        }
+    }
+
+    /// Takes controllers' settings from `kept` into its streams of the same direction and name.
+    pub fn keep_controller_settings(&mut self, kept: &[StreamConfig], kept_defaults: bool) {
+        if self.streams.is_empty() {
+            if kept_defaults {
+                self.streams = kept.to_vec();
+            }
+            return;
+        }
+        for (at, stream) in kept.iter().enumerate() {
+            let alike = |other: &StreamConfig| {
+                other.direction == stream.direction && other.name == stream.name
+            };
+            let earlier = kept[..at].iter().filter(|other| alike(other)).count();
+            if let Some(own) = self
+                .streams
+                .iter_mut()
+                .filter(|own| alike(own))
+                .nth(earlier)
+            {
+                own.keep_controller_settings(stream);
+            }
         }
     }
 
@@ -1597,6 +1634,60 @@ mod tests {
         let text = toml::to_string(&off).expect("writes");
         let again: Config = toml::from_str(&text).expect("reads");
         assert!(!again.new_stream_id_on_change, "{text}");
+    }
+
+    /// Keeping a binding leaves what an app changed in the file since the daemon read it.
+    #[test]
+    fn a_kept_binding_leaves_an_apps_changes() {
+        let unnamed = StreamConfig::new(Direction::In);
+        let video = StreamConfig::video_input("Video");
+        let mut delayed = StreamConfig::call_stream(Direction::In);
+        delayed.least_delay = Some(54_667_000);
+        let read = vec![
+            StreamConfig::call_stream(Direction::Out),
+            delayed,
+            unnamed.clone(),
+            unnamed.clone(),
+            video.clone(),
+        ];
+        let mut kept = read.clone();
+        kept[0].format = Some("0x0205021800806000".into());
+        kept[3].bound = Some("0xd011e5ff7097f544:1".into());
+        kept[4].bound = Some("0xd011e5ff7097f544:0".into());
+        let mut unmuted = StreamConfig::call_stream(Direction::Out);
+        unmuted.muted = false;
+        let mut fewer = unnamed.clone();
+        fewer.channels = 4;
+        let added = StreamConfig {
+            name: "Share".into(),
+            ..StreamConfig::new(Direction::Out)
+        };
+        let mut file = EndpointConfig::new("Desk", Some(0));
+        file.streams = vec![
+            added.clone(),
+            unmuted,
+            StreamConfig::call_stream(Direction::In),
+            fewer,
+            unnamed,
+            video,
+        ];
+        file.keep_controller_settings(&kept, false);
+        assert_eq!(file.streams[0], added);
+        assert!(!file.streams[1].muted);
+        assert_eq!(file.streams[1].format, kept[0].format);
+        assert_eq!(file.streams[2].least_delay, None);
+        assert_eq!(
+            (file.streams[3].channels, &file.streams[3].bound),
+            (4, &None)
+        );
+        assert_eq!(file.streams[4].bound, kept[3].bound);
+        assert_eq!(file.streams[5].bound, kept[4].bound);
+        let mut defaults = EndpointConfig::new("Desk", Some(0));
+        defaults.streams.clear();
+        defaults.keep_controller_settings(&kept, false);
+        assert!(defaults.streams.is_empty());
+        defaults.keep_controller_settings(&kept, true);
+        assert_eq!(defaults.streams, kept);
     }
 
     /// triib 1.0's talkers and listeners read as entities of their one

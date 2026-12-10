@@ -222,6 +222,10 @@ Rules for changing it:
   configuration file's inode. Without it, an app writing a stale copy
   loses another writer's change.
 - **Writes** are by atomic rename.
+- **What the daemon writes:** a stream's format, transit time, clock
+  source, mappings and binding, into the file's stream of the same
+  direction and name. The rest of each stream stays as the file has it,
+  so an app's change the daemon hasn't read yet stays.
 - **Change detection:** the daemon watches the folder with inotify,
   which catches writes within one timestamp tick that the mtime check
   misses. It keeps the two-second check as a fallback.

@@ -43,6 +43,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 - A change to the file had every talker declare at once, even one still
   waiting for a bridge to let its old declaration go, as for 2 s after
   its format changed. It now keeps waiting.
+- Writing a binding, mapping or format a controller set put the daemon's
+  own copy of every stream back into the file, undoing what an app had
+  changed there since the daemon last read it: plaa's unmuting of a
+  call's output, or its clearing of the call input's least delay. The
+  daemon now writes only what controllers set.
 
 ## [0.5.0] (2026-12-08)
 
