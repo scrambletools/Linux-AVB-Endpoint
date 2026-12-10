@@ -340,6 +340,66 @@ impl Reservation {
     }
 }
 
+/// What an output that went away left with a bridge: which of its index's
+/// stream IDs it sent and when each was last given up, and what it
+/// declared. A stream that comes in its place within [`GROWN_MOST`] and
+/// asks for anything else takes another of the IDs, as a bridge keeps a
+/// stream ID's value while any registration of it lasts and fails a
+/// talker declaring another under it (Talker Failed, code 16): the
+/// PreSonus switch failed the call output that took a pool output's index,
+/// and the pool output that took the video output's, for hours
+/// (2026-12-09).
+#[derive(Debug, Clone, Copy)]
+struct Retired {
+    generation: u8,
+    given_up: [Option<Duration>; GENERATIONS as usize],
+    declared: TalkerDeclaration,
+}
+
+impl Retired {
+    /// Whether `declaration` asks a bridge for what this declared, its
+    /// stream ID aside.
+    fn declared_as(&self, declaration: &TalkerDeclaration) -> bool {
+        let first_value = |declared: &TalkerDeclaration| {
+            (
+                declared.destination,
+                declared.vlan_id,
+                declared.max_frame_size,
+                declared.max_interval_frames,
+                declared.priority,
+                declared.rank,
+                declared.accumulated_latency,
+            )
+        };
+        first_value(&self.declared) == first_value(declaration)
+    }
+
+    /// The generation a stream new at its index takes, and whether it
+    /// waits for the bridge to let this one's value go first: this one's,
+    /// where the new asks for the same; else the next not given up within
+    /// [`GROWN_MOST`]; else, every other given up lately, this one's once
+    /// the bridge let its value go.
+    fn next_for(&self, declaration: &TalkerDeclaration, since: Duration) -> (u8, bool) {
+        if self.declared_as(declaration) {
+            return (self.generation, false);
+        }
+        (1..GENERATIONS)
+            .map(|step| (self.generation + step) % GENERATIONS)
+            .find(|&generation| {
+                self.given_up[usize::from(generation)].is_none_or(|at| since >= at + GROWN_MOST)
+            })
+            .map_or((self.generation, true), |generation| (generation, false))
+    }
+
+    /// Whether a bridge may still hold anything of it.
+    fn lasts(&self, since: Duration) -> bool {
+        self.given_up
+            .iter()
+            .flatten()
+            .any(|&at| since < at + GROWN_MOST)
+    }
+}
+
 /// A talker output: its endpoint, and its index there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Out(usize, u16);
@@ -1543,6 +1603,9 @@ pub struct Runtime {
     /// declared at the latest.
     shared_bandwidth: HashMap<u64, u64>,
     shared_held: HashMap<u64, (u32, Duration)>,
+    /// The outputs that went away as their entity's streams changed or it
+    /// stopped, by entity and index, while a bridge may hold their streams.
+    retired: HashMap<(EntityId, u16), Retired>,
     /// The interface's counters, as every endpoint on it reports them for
     /// its AVB_INTERFACE: how often the link came up and went down, and
     /// the grandmaster changed; and the grandmaster gptpd last named.
@@ -1943,6 +2006,7 @@ impl Runtime {
             talker_leave_alls: 0,
             shared_bandwidth: HashMap::new(),
             shared_held: HashMap::new(),
+            retired: HashMap::new(),
             interface_counters: [0; 32],
             grandmaster: None,
             modified: modified(path.as_ref()),
@@ -2291,6 +2355,7 @@ impl Runtime {
             self.endpoints.push(endpoint);
         }
         self.endpoints.sort_by_key(|endpoint| endpoint.place);
+        self.renumber_retired(since);
         if self.maap.is_none() && wanted > 0 {
             let mut maap = Maap::new(mac, block as u16);
             maap.start(now);
@@ -3284,6 +3349,7 @@ impl Runtime {
     /// ended, without a departure, which would take the other program's
     /// entity from controllers too.
     fn hold_endpoint(&mut self, index: usize) {
+        self.retire_outputs(index, &[]);
         for out in self.outs().into_iter().filter(|out| out.0 == index) {
             self.output_mut(out).talker = None;
             self.withdraw_talker(out);
@@ -3320,6 +3386,7 @@ impl Runtime {
     /// declarations withdrawn, its threads and virtual audio devices
     /// ended, and its departure said.
     fn stop_endpoint(&mut self, index: usize) {
+        self.retire_outputs(index, &[]);
         for out in self.outs().into_iter().filter(|out| out.0 == index) {
             self.output_mut(out).talker = None;
             self.withdraw_talker(out);
@@ -3357,6 +3424,7 @@ impl Runtime {
         };
         let outputs = kept(false, earlier.outputs.len());
         let inputs = kept(true, earlier.inputs.len());
+        self.retire_outputs(index, &outputs);
         for out in self.outs().into_iter().filter(|out| out.0 == index) {
             if !outputs.contains(&out.1) {
                 self.output_mut(out).talker = None;
@@ -3389,6 +3457,17 @@ impl Runtime {
         made.entity.take_over(now, &earlier.entity);
         made.entity
             .carry_streams(&earlier.entity, &outputs, &inputs);
+        // A talker carried on sends under the stream ID of its generation,
+        // which the made entity, starting from the first, says too.
+        for &at in &outputs {
+            let generation = made.outputs[usize::from(at)].generation;
+            if let Some((stream_id, _)) = made.entity.output_stream(at)
+                && generation != 0
+            {
+                made.entity
+                    .set_output_stream_id(at, stream_generation(stream_id, generation));
+            }
+        }
         if outputs.len() + inputs.len() > 0 {
             log(format!(
                 "{}: {} streams go on as they were",
@@ -4385,6 +4464,101 @@ impl Runtime {
         }
     }
 
+    /// Notes the outputs of endpoint `index` that go away, all but those
+    /// at `kept`, that declared their streams to a bridge: what a stream
+    /// new at their index must not declare under the same stream ID.
+    fn retire_outputs(&mut self, index: usize, kept: &[u16]) {
+        if self.lite.is_some() {
+            return;
+        }
+        let since = self.elapsed();
+        let entity = self.entity_of(index);
+        for out in self.outs().into_iter().filter(|out| out.0 == index) {
+            let output = self.output(out);
+            let history = output.declared.is_some() || output.given_up.iter().any(Option::is_some);
+            if kept.contains(&out.1) || !history {
+                continue;
+            }
+            let Some(declared) = self.declaration(out) else {
+                continue;
+            };
+            let output = self.output(out);
+            let mut given_up = output.given_up;
+            given_up[usize::from(output.generation)] = Some(since);
+            self.retired.insert(
+                (entity, out.1),
+                Retired {
+                    generation: output.generation,
+                    given_up,
+                    declared,
+                },
+            );
+        }
+    }
+
+    /// Gives each output new at an index where another went away lately
+    /// a stream ID no bridge holds another value for, as
+    /// [`Retired::next_for`] picks it; one that waits does as a talker
+    /// whose reservation changed.
+    fn renumber_retired(&mut self, since: Duration) {
+        self.retired.retain(|_, retired| retired.lasts(since));
+        if self.lite.is_some() || self.retired.is_empty() {
+            return;
+        }
+        let leave_alls = self.talker_leave_alls;
+        let mut moved = false;
+        for out in self.outs() {
+            // An output carried on keeps its own history.
+            let output = self.output(out);
+            if output.declared.is_some() || output.given_up.iter().any(Option::is_some) {
+                continue;
+            }
+            let key = (self.entity_of(out.0), out.1);
+            let Some(retired) = self.retired.remove(&key) else {
+                continue;
+            };
+            let (Some(declaration), Some((stream_id, _))) = (
+                self.declaration(out),
+                self.endpoints[out.0].entity.output_stream(out.1),
+            ) else {
+                self.retired.insert(key, retired);
+                continue;
+            };
+            let (generation, waits) = retired.next_for(&declaration, since);
+            let name = self.out_name(out);
+            let output = self.output_mut(out);
+            output.generation = generation;
+            output.given_up = retired.given_up;
+            output.given_up[usize::from(generation)] = None;
+            // Under the old stream ID a bridge may still hold the old
+            // reservation; under another it holds nothing.
+            output.declared =
+                (generation == retired.generation).then(|| Reservation::of(&retired.declared));
+            if waits {
+                output.changed_from = Some(leave_alls);
+                output.redeclare_at = output.redeclare_at.map(|_| since + GROWN_MOST);
+                log(format!(
+                    "{name}: another stream went away from its place lately, \
+                     so it waits for the bridge to let that one go"
+                ));
+            }
+            let id = stream_generation(stream_id, generation);
+            if id != stream_id {
+                self.endpoints[out.0].entity.set_output_stream_id(out.1, id);
+                moved = true;
+                log(format!(
+                    "{name}: another stream went away from its place lately, so it goes on as stream {id}"
+                ));
+            }
+        }
+        if moved {
+            let now = self.now();
+            for input in self.ins() {
+                self.endpoints[input.0].entity.probe_again(now, input.1);
+            }
+        }
+    }
+
     /// When a talker whose format changed declares again: soon, unless its
     /// stream grew past what it declared before, through a bridge; or,
     /// with `new_stream_id_on_change`, unless its reservation changed at
@@ -5134,6 +5308,12 @@ impl Runtime {
                         .withdraw(since, msrp::attribute::LISTENER, &key);
                 }
             }
+        }
+        if self.lite.is_none() {
+            let vlan = wanted
+                .and(declaration)
+                .map(|declaration| declaration.vlan_id);
+            self.port.listen_on(since, stream_id, vlan);
         }
         declaration
     }
@@ -5989,6 +6169,7 @@ impl Runtime {
                 self.port
                     .msrp
                     .withdraw(since, msrp::attribute::LISTENER, &stream_id.to_be_bytes());
+                self.port.listen_on(since, stream_id, None);
             }
             self.port
                 .withdraw_streams(since, std::mem::take(&mut streams));
@@ -7656,6 +7837,82 @@ mod tests {
         moved.accumulated_latency = 2 * TALKER_LATENCY;
         assert!(!moves(&esp_amp, &moved, true));
         assert!(!moves(&esp_amp, &moved, false));
+    }
+
+    /// A stream new at an output's index, where another went away
+    /// moments before, as plaa's call output took a pool output's index:
+    /// one asking for anything else goes on under another of the index's
+    /// stream IDs, one asking for the same under the old one, and one that
+    /// finds every other given up lately waits for the bridge.
+    #[test]
+    fn a_new_stream_in_a_lately_retired_place_takes_another_stream_id() {
+        let declared = |max_frame_size: u16, priority: u8| TalkerDeclaration {
+            stream_id: 0xa010_a3a8_113f_7001,
+            destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb7]),
+            vlan_id: VLAN,
+            max_frame_size,
+            max_interval_frames: 1,
+            priority,
+            rank: true,
+            accumulated_latency: TALKER_LATENCY,
+            failure: None,
+            event: avb_mrp::Event::New,
+        };
+        let pool = declared(792, PRIORITY);
+        let call = declared(120, CLASS_B_PRIORITY);
+        let since = Duration::from_secs(100);
+        let retired = Retired {
+            generation: 0,
+            given_up: [Some(since), None, None, None],
+            declared: pool,
+        };
+        // The call output, in the pool output's place: the next ID.
+        assert_eq!(retired.next_for(&call, since), (1, false));
+        // The same stream back in its place, its ID back too, even with
+        // another stream ID of its own.
+        let mut back = pool;
+        back.stream_id = 0xa010_a3a8_113f_7041;
+        assert_eq!(retired.next_for(&back, since), (0, false));
+        // A destination or VLAN of its own is another value as well.
+        let mut elsewhere = pool;
+        elsewhere.destination = MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb8]);
+        assert_eq!(retired.next_for(&elsewhere, since), (1, false));
+        // Generations given up lately are passed over, and those given up
+        // longer ago than a bridge keeps them taken again.
+        let churned = Retired {
+            generation: 1,
+            given_up: [
+                Some(since - GROWN_MOST),
+                Some(since),
+                Some(since - Duration::from_secs(1)),
+                None,
+            ],
+            declared: pool,
+        };
+        assert_eq!(churned.next_for(&call, since), (3, false));
+        let all_lately = Retired {
+            given_up: [
+                Some(since - GROWN_MOST + Duration::from_secs(1)),
+                Some(since),
+                Some(since),
+                Some(since),
+            ],
+            ..churned
+        };
+        assert_eq!(all_lately.next_for(&call, since), (1, true));
+        let after = Retired {
+            given_up: [
+                Some(since - GROWN_MOST),
+                Some(since),
+                Some(since),
+                Some(since),
+            ],
+            ..churned
+        };
+        assert_eq!(after.next_for(&call, since), (0, false));
+        // Kept only while a bridge may hold it.
+        assert!(retired.lasts(since + GROWN_MOST - Duration::from_millis(1)));
+        assert!(!retired.lasts(since + GROWN_MOST));
     }
 
     /// A class B talker offers class B's formats first, so a frame each

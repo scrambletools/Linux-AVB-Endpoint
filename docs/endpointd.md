@@ -1292,6 +1292,23 @@ count, such as a 6-channel amp input, connects as it is set (the user,
     true` in the file moves a talker to its next stream ID whenever
     its frame size, frames each interval or class change, smaller as
     well as larger. It is off by default (0.3.5).
+  - **A new stream in another's place:** a stream's ID follows its
+    output's index, so a stream added ahead of others, as the call
+    output plaa adds ahead of the pool talkers, gives each one after it
+    the index, and the stream ID, another stream had. Declared at once
+    under that ID, it met a bridge that still held the old stream's
+    value: the PreSonus switch failed the call output, in a pool
+    talker's place, and a pool talker, in the video output's, with
+    Talker Failed code 16 ("Changes in FirstValue for a registered
+    StreamID"), for hours, so a call's voice never left this computer
+    (2026-12-09). Since then a stream new at an index where another
+    went away within 32 s goes on under the old one's stream ID only
+    where it asks a bridge for just what that one did; else under the
+    next of the index's four stream IDs not given up in that time; else,
+    every other given up lately, under the old one's once the bridge
+    let it go, as a changed reservation waits. The daemon keeps this
+    only while it runs: one restarted onto a file whose outputs moved
+    declares them at once, as before.
   - **Releasing:** after the last app stream unlinks, and 30 s more, the
     daemon disconnects, so pauses, seeks and track changes don't cost an
     ACMP and MSRP round each. A device counts as in use while a PipeWire

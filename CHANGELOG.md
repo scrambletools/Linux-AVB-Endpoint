@@ -12,6 +12,23 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   controller, talker, video and call sound that plaa and foon build on.
   It takes the avb crates and avb-endpointd from this workspace.
 
+### Fixes
+
+- A stream added ahead of others, as the call output plaa adds ahead of
+  the pool talkers, gave each stream after it the stream ID another
+  stream had moments before. A bridge still holding the old stream's
+  reservation, as the PreSonus switch does, refused the new one (Talker
+  Failed, code 16) for as long as it stayed declared, so a call's voice
+  never reached the other side. Such a stream now goes on under another
+  of its place's stream IDs, unless it asks for just what the old one
+  did.
+- An input listening to a stream on another VLAN than 2 now declares
+  that VLAN through MVRP while it listens, so a bridge passes the stream
+  on to this computer (AVB Core CORE-21). Streams on VLAN 2, the SR
+  classes' own, need nothing more: the daemon declares VLAN 2 anyway.
+- A talker carried through a change to the file, under the second or a
+  later of its stream IDs, told controllers the first.
+
 ## [0.5.0] (2026-12-08)
 
 The daemon is 0.4.1's with two fixes to the network devices, and its

@@ -6,6 +6,7 @@
 //! domains are declared once for the port; each talker's stream and each
 //! listener's declaration is an attribute of its own.
 
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use atdecc::StreamId;
@@ -25,6 +26,10 @@ pub struct Port {
     /// port whose neighbour declares the talker's class; elsewhere the
     /// port is the edge of that class's domain.
     domains: [Domain; 2],
+    /// The VLAN of each stream the endpoints listen to, which the port
+    /// declares through MVRP beside VLAN 2, so a bridge passes the stream
+    /// on to it (AVB Core CORE-21).
+    listening: HashMap<u64, u16>,
 }
 
 impl Port {
@@ -33,6 +38,40 @@ impl Port {
             msrp: Participant::new(msrp::FORMAT, Duration::ZERO, seed).with_twins(msrp::twin),
             mvrp: Participant::new(mvrp::FORMAT, Duration::ZERO, seed ^ 0x5555),
             domains: [Domain::CLASS_A, Domain::CLASS_B],
+            listening: HashMap::new(),
+        }
+    }
+
+    /// The VLANs the port declares for the streams it listens to, beside
+    /// VLAN 2.
+    fn listener_vlans(&self) -> BTreeSet<u16> {
+        self.listening
+            .values()
+            .copied()
+            .filter(|&vlan| vlan != VLAN)
+            .collect()
+    }
+
+    /// Declares the VLAN of `stream`, which the endpoints listen to on
+    /// `vlan`, or with `None` no longer, and withdraws a VLAN no stream
+    /// listened to uses any more. A talker's VLAN of 0 is its SR class's,
+    /// VLAN 2, which the port declares anyway.
+    pub fn listen_on(&mut self, since: Duration, stream: u64, vlan: Option<u16>) {
+        let before = self.listener_vlans();
+        match vlan.filter(|&vlan| vlan != 0) {
+            Some(vlan) => {
+                self.listening.insert(stream, vlan);
+            }
+            None => {
+                self.listening.remove(&stream);
+            }
+        }
+        let after = self.listener_vlans();
+        for &vlan in after.difference(&before) {
+            self.mvrp.declare(since, mvrp::VID, mvrp::value(vlan), None);
+        }
+        for &vlan in before.difference(&after) {
+            self.mvrp.withdraw(since, mvrp::VID, &mvrp::value(vlan));
         }
     }
 
@@ -46,9 +85,14 @@ impl Port {
         }
     }
 
-    /// Withdraws VLAN 2 and the SR classes, as the port leaves AVB for AVB
-    /// Lite: the one time the endpoints no longer need them.
+    /// Withdraws VLAN 2, the streams' VLANs and the SR classes, as the
+    /// port leaves AVB for AVB Lite: the one time the endpoints no longer
+    /// need them.
     pub fn leave(&mut self, since: Duration) {
+        for vlan in self.listener_vlans() {
+            self.mvrp.withdraw(since, mvrp::VID, &mvrp::value(vlan));
+        }
+        self.listening.clear();
         for domain in &self.domains {
             self.msrp
                 .withdraw(since, msrp::attribute::DOMAIN, &domain.value()[..1]);
@@ -212,6 +256,43 @@ mod tests {
             classes,
             [Domain::CLASS_B.class_id, Domain::CLASS_A.class_id]
         );
+    }
+
+    /// A stream the endpoints listen to on another VLAN than 2 has that
+    /// VLAN declared through MVRP, once for all its streams, until the
+    /// last stops; VLAN 2 and a talker's 0, its SR class's, add nothing.
+    #[test]
+    fn a_listened_streams_vlan_is_declared_while_it_is_listened_to() {
+        let mut port = Port::new(11);
+        port.join(Duration::ZERO);
+        let declared = |values: &[Value]| -> Vec<Vec<u8>> {
+            let mut vids: Vec<Vec<u8>> = values
+                .iter()
+                .filter(|value| value.attribute_type == mvrp::VID && value.event.declares())
+                .map(|value| value.value.clone())
+                .collect();
+            vids.sort();
+            vids.dedup();
+            vids
+        };
+        port.listen_on(Duration::ZERO, ONE.0, Some(7));
+        port.listen_on(Duration::ZERO, TWO.0, Some(7));
+        port.listen_on(Duration::ZERO, 3, Some(VLAN));
+        port.listen_on(Duration::ZERO, 4, Some(0));
+        let (_, mvrp) = sent(&mut port, Duration::ZERO, Duration::from_secs(2));
+        assert_eq!(declared(&mvrp), [mvrp::value(VLAN), mvrp::value(7)]);
+        let since = Duration::from_secs(3);
+        port.listen_on(since, ONE.0, None);
+        port.listen_on(since, 3, None);
+        port.listen_on(since, 4, None);
+        let (_, mvrp) = sent(&mut port, since, since + Duration::from_secs(1));
+        assert!(withdrawn(&mvrp, mvrp::VID).is_empty());
+        let since = Duration::from_secs(5);
+        port.listen_on(since, TWO.0, None);
+        let (_, mvrp) = sent(&mut port, since, since + Duration::from_secs(1));
+        let mut gone = withdrawn(&mvrp, mvrp::VID);
+        gone.dedup();
+        assert_eq!(gone, [mvrp::value(7)]);
     }
 
     #[test]
