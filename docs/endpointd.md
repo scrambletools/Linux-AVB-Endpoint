@@ -1288,10 +1288,12 @@ count, such as a 6-channel amp input, connects as it is set (the user,
     switch went on reserving a stream that changed from 32 channels in
     class A to 2 in class B as class A for over an hour, so the next
     bridge held the class B frames to its 1 Mbit/s class B floor and
-    dropped most of them. `new_stream_id_on_change =
-    true` in the file moves a talker to its next stream ID whenever
-    its frame size, frames each interval or class change, smaller as
-    well as larger. It is off by default (0.3.5).
+    dropped most of them. So a talker moves to its next stream ID
+    whenever its frame size, frames each interval or class change,
+    smaller as well as larger: `new_stream_id_on_change`, on by default
+    since the release after 0.5.0 (0.3.5 to 0.5.0 had it off unless the
+    file said `true`). `new_stream_id_on_change = false` in the file has
+    a talker move only when its stream grows.
   - **A new stream in another's place:** a stream's ID follows its
     output's index, so a stream added ahead of others, as the call
     output plaa adds ahead of the pool talkers, gives each one after it

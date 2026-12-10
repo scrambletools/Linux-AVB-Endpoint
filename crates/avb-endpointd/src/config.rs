@@ -52,10 +52,10 @@ pub struct Config {
     /// another of its stream IDs, which no bridge holds anything of. It is
     /// for bridges that keep the first reservation they registered for a
     /// stream ID while it stays declared and queue the stream by it, as
-    /// the MOTU switch does. Off by default: a talker then moves only when
-    /// its stream grows, and otherwise declares again on the same ID 2 s
-    /// after withdrawing it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// the MOTU switch does. On by default; `false` has a talker move
+    /// only when its stream grows, and otherwise declare again on the
+    /// same ID 2 s after withdrawing it, the default up to 0.5.0.
+    #[serde(skip_serializing_if = "is_true")]
     pub new_stream_id_on_change: bool,
     /// Which listener inputs on other devices get a sink here: every
     /// compatible one but those hidden, the default, or only those pinned.
@@ -123,7 +123,7 @@ impl Default for Config {
             multicast_escalation: false,
             unicast_fanout: None,
             media_vlan: None,
-            new_stream_id_on_change: false,
+            new_stream_id_on_change: true,
             destinations: Shown::All,
             sources: Shown::Pinned,
             destination_talkers: None,
@@ -377,6 +377,10 @@ pub struct StreamConfig {
     /// own choice when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub least_delay: Option<u64>,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -1578,6 +1582,21 @@ mod tests {
     fn entry(text: &str) -> EndpointConfig {
         let config: Config = toml::from_str(text).expect("parses");
         config.endpoints.into_iter().next().expect("an endpoint")
+    }
+
+    /// A talker moves to another stream ID on any change unless the file
+    /// says otherwise, and a file saying so keeps it through a write.
+    #[test]
+    fn a_new_stream_id_on_change_is_the_default() {
+        let none: Config = toml::from_str("").expect("parses");
+        assert!(none.new_stream_id_on_change);
+        let text = toml::to_string(&none).expect("writes");
+        assert!(!text.contains("new_stream_id_on_change"), "{text}");
+        let off: Config = toml::from_str("new_stream_id_on_change = false\n").expect("parses");
+        assert!(!off.new_stream_id_on_change);
+        let text = toml::to_string(&off).expect("writes");
+        let again: Config = toml::from_str(&text).expect("reads");
+        assert!(!again.new_stream_id_on_change, "{text}");
     }
 
     /// triib 1.0's talkers and listeners read as entities of their one

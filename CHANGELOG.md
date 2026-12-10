@@ -12,6 +12,15 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   controller, talker, video and call sound that plaa and foon build on.
   It takes the avb crates and avb-endpointd from this workspace.
 
+### Changes
+
+- `new_stream_id_on_change` is on by default: a talker whose
+  reservation changes, in frame size, frames each interval or class,
+  goes on at once under another of its stream IDs, rather than declaring
+  again on the same one 2 s after withdrawing it, which a bridge keeping
+  the old reservation queued by the old one. A file saying
+  `new_stream_id_on_change = false` keeps the old way.
+
 ### Fixes
 
 - A stream added ahead of others, as the call output plaa adds ahead of
