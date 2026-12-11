@@ -875,13 +875,13 @@ wake = "dbus:run.plaa"     # or "unit:<name>.service"
 An entity can take calls between computers for an app that shows them,
 answering for it while the app is closed, and carry a call's sound on
 streams of its own (plaa's video calls, stages 1 and 2, John
-2026-12-04). Off by default.
+2026-12-04; foon's since 2026-12-11). Off by default.
 
 ```toml
 [[endpoint]]
 default = true
 name = "studio"
-call = { name = "Studio desk", wake = "dbus:run.plaa" }
+call = { name = "Studio desk", wake = "dbus:run.foon" }
 
 [[endpoint.stream]]        # set_call adds these two after the entity's streams
 direction = "out"
