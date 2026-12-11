@@ -539,9 +539,9 @@ impl StreamConfig {
         self.video && self.camera && self.direction == Direction::In
     }
 
-    /// Whether it takes PipeWire: a virtual audio device's, or a camera's.
+    /// Whether it takes PipeWire: a virtual audio device's, a camera's, or a camera output's self view.
     pub fn needs_pipewire(&self) -> bool {
-        self.is_virtual() || self.is_camera()
+        self.is_virtual() || self.is_camera() || self.capture_device().is_some()
     }
 
     /// The stream format a controller last chose.

@@ -797,8 +797,16 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   is still going, is left out and counted. After one, H.264 waits for the
   next key picture.
 - **No wake:** an output sending a camera wakes no app.
+- **Seeing it here:** while a video output has `capture` and PipeWire
+  runs, the daemon lists a camera for this computer's apps, "<entity>
+  <stream> (self)", PipeWire node `avb-<entity ID>-self-<output, from
+  1>`, so a call app can show its own picture (the user, 2026-12-11,
+  for foon). It shows each MJPEG picture the output sends, put back
+  together as a listener would, while an app shows it. Opening it opens
+  no camera: it shows nothing while the output is off or sends H.264.
 - **The status:** the stream has `capture` (`device`, `state` "off",
-  "idle" or "sending", `mode`, `encoded`, `pictures`, `dropped`),
+  "idle" or "sending", `mode`, `encoded`, `pictures`, `dropped`,
+  `self_view`),
   `capture_error` where the camera can't be sent, `unmuted_by` and
   `video_lag_ns`. `[[local_camera]]` lists the computer's cameras:
   `device`, `card`, the `formats` an output sending it offers, `modes`,
@@ -806,7 +814,7 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   `h264_profile` (such as "Constrained Baseline 4.0"),
   `h264_profile_idc`, `h264_constraints`, `h264_level_idc` and
   `h264_call_ready` (Constrained Baseline at level 4.0 or lower, as calls
-  need). `features` lists `video-capture`.
+  need). `features` lists `video-capture` and `video-self-view`.
 - **H.264 profiles:** only a camera's SPS says its profile and level, so
   the first time an output names a camera in `capture`, the daemon
   streams the camera's H.264 for up to 2 s (the user, 2026-12-11, "Yes,

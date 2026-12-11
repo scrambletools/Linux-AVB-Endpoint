@@ -118,6 +118,9 @@ pub struct CaptureStatus {
     pub pictures: u64,
     /// Pictures left out: too big for the reservation, or come while the last was still going.
     pub dropped: u64,
+    /// The PipeWire node of the camera showing this computer the MJPEG pictures it sends, while it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_view: Option<String>,
 }
 
 /// A video talker output on another device, as a camera here.
@@ -412,8 +415,9 @@ pub struct EndpointStatus {
 /// an input, `video` with `formats` and `interval_frames` and `wake` on an
 /// output (`video-output`), `dump` with `dump_limit_mb` and `dump_raw`
 /// on a video input, `call` on an entity, and `capture` with `unmuted_by` and
-/// `video_lag_ns` on a video output and `[[local_camera]]` (`video-capture`).
-pub const FEATURES: [&str; 7] = [
+/// `video_lag_ns` on a video output and `[[local_camera]]` (`video-capture`),
+/// and the capture's `self_view` camera (`video-self-view`).
+pub const FEATURES: [&str; 8] = [
     "video",
     "cameras",
     "wake",
@@ -421,6 +425,7 @@ pub const FEATURES: [&str; 7] = [
     "dump",
     "call",
     "video-capture",
+    "video-self-view",
 ];
 
 /// One of a device's streams.

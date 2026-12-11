@@ -466,6 +466,10 @@ struct OutputState {
     /// For a video output sending a camera, its capture while it sends, and what it says of itself.
     capture: Option<crate::capture::Capture>,
     capture_shared: Arc<crate::capture::Shared>,
+    /// The camera showing this computer what it sends, with its PipeWire node name, while it has a capture.
+    self_view: Option<(String, avb_pipewire::VirtualCamera)>,
+    /// Whether that camera was tried since it had a capture, so a failure is said once.
+    self_view_tried: bool,
 }
 
 /// A camera on this computer as last listed.
@@ -798,6 +802,11 @@ fn node_name(entity: u64, input: bool, index: usize) -> String {
 /// from 1.
 fn camera_name(entity: u64, index: usize) -> String {
     format!("avb-{entity:016x}-camera-{}", index + 1)
+}
+
+/// The PipeWire node name of the camera showing what a camera output sends: its entity's ID and its output, counted from 1.
+fn self_view_name(entity: u64, index: usize) -> String {
+    format!("avb-{entity:016x}-self-{}", index + 1)
 }
 
 /// A device's entity model, one for its model's and its streams' every
@@ -3768,6 +3777,7 @@ impl Runtime {
                     .out_config(at)
                     .capture_device()
                     .is_some()
+                    || self.output(Out(index, at)).self_view.is_some()
                 {
                     self.update_capture(Out(index, at));
                 }
@@ -3779,8 +3789,16 @@ impl Runtime {
     fn update_capture(&mut self, out: Out) {
         let config = self.endpoints[out.0].out_config(out.1);
         let Some(device) = config.capture_device().map(PathBuf::from) else {
+            let name = self.out_name(out);
+            let output = self.output_mut(out);
+            output.self_view_tried = false;
+            if let Some((node, _)) = output.self_view.take() {
+                log(format!("{name}: camera {node} removed"));
+            }
             return;
         };
+        self.make_self_view(out);
+        let config = self.endpoints[out.0].out_config(out.1);
         let lag = Duration::from_nanos(config.video_lag_ns.unwrap_or(0));
         let on = !config.muted && self.output(out).app_ready > 0;
         let wanted = if on { self.capture_target(out) } else { None };
@@ -3807,7 +3825,18 @@ impl Runtime {
             return;
         };
         let clock = self.clock.clone();
-        match crate::capture::Capture::start(device.clone(), target, clock, shared.clone()) {
+        let self_view = self
+            .output(out)
+            .self_view
+            .as_ref()
+            .map(|(_, camera)| camera.clone());
+        match crate::capture::Capture::start(
+            device.clone(),
+            target,
+            clock,
+            shared.clone(),
+            self_view,
+        ) {
             Ok(capture) => {
                 log(format!(
                     "{name}: a listener is ready, sending {}",
@@ -3819,6 +3848,36 @@ impl Runtime {
                 log(format!("{name}: can't send {}: {error}", device.display()));
                 shared.set_error(Some(format!("{}: {error}", device.display())));
             }
+        }
+    }
+
+    /// Lists a camera output's self view in PipeWire, once PipeWire runs: a camera of its own showing what it sends.
+    fn make_self_view(&mut self, out: Out) {
+        if self.output(out).self_view_tried {
+            return;
+        }
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        let name = self.out_name(out);
+        let node = self_view_name(
+            self.endpoints[out.0].entity.entity_id().0,
+            usize::from(out.1),
+        );
+        let made = audio.add_camera(CameraSpec {
+            name: node.clone(),
+            description: format!("{name} (self)"),
+            sizes: vec![crate::capture::MJPEG_SIZE],
+            frame_rate: video::CAMERA_RATE,
+        });
+        let output = self.output_mut(out);
+        output.self_view_tried = true;
+        match made {
+            Ok(camera) => {
+                log(format!("{name}: camera {node} shows what it sends"));
+                output.self_view = Some((node, camera));
+            }
+            Err(error) => log(format!("{name}: no camera showing what it sends: {error}")),
         }
     }
 
@@ -8174,6 +8233,7 @@ fn capture_status(
         encoded: shared.encoded(),
         pictures: shared.pictures(),
         dropped: shared.dropped(),
+        self_view: output.self_view.as_ref().map(|(node, _)| node.clone()),
     })
 }
 

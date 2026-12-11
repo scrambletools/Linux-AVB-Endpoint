@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use atdecc::MacAddress;
 use atdecc::stream_format::StreamFormat;
 use avb_net::stream::FrameSender;
+use avb_pipewire::VirtualCamera;
 use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
 use serde::{Deserialize, Serialize};
@@ -376,12 +377,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Starts sending the camera at `device` as `target` says, counting in `shared`.
+    /// Starts sending the camera at `device` as `target` says, counting in `shared`, each MJPEG picture also shown on `self_view`.
     pub fn start(
         device: PathBuf,
         target: Target,
         clock: Arc<MediaClock>,
         shared: Arc<Shared>,
+        self_view: Option<VirtualCamera>,
     ) -> io::Result<Capture> {
         let sender = FrameSender::open(&target.interface)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -398,7 +400,17 @@ impl Capture {
                 (device.clone(), target.clone(), stop.clone(), shared.clone());
             std::thread::Builder::new()
                 .name("camera".into())
-                .spawn(move || capture(&device, &target, &clock, &queue, &stop, &shared))
+                .spawn(move || {
+                    capture(
+                        &device,
+                        &target,
+                        &clock,
+                        &queue,
+                        &stop,
+                        &shared,
+                        self_view.as_ref(),
+                    )
+                })
         };
         let capturing = match capturing {
             Ok(thread) => thread,
@@ -450,6 +462,7 @@ fn capture(
     queue: &SyncSender<Picture>,
     stop: &AtomicBool,
     shared: &Shared,
+    self_view: Option<&VirtualCamera>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         shared.state.store(OPENING, Ordering::Relaxed);
@@ -492,6 +505,7 @@ fn capture(
                 }
             };
             shared.state.store(SENDING, Ordering::Relaxed);
+            show_here(self_view, &picture);
             match queue.try_send(picture) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
@@ -506,6 +520,29 @@ fn capture(
             break;
         }
     }
+}
+
+/// Shows an MJPEG picture on the camera showing this computer what it sends, while an app shows that camera.
+fn show_here(self_view: Option<&VirtualCamera>, picture: &Picture) {
+    let Some(camera) = self_view.filter(|camera| camera.in_use()) else {
+        return;
+    };
+    if picture.codec != Codec::Mjpeg {
+        return;
+    }
+    if let Some(jpeg) = reassembled(&picture.payloads) {
+        camera.show(jpeg);
+    }
+}
+
+/// A picture's JPEG as a listener puts it back together from its frames' payloads.
+fn reassembled(payloads: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let last = payloads.len().checked_sub(1)?;
+    let mut depacketizer = jpeg::Depacketizer::new();
+    payloads
+        .iter()
+        .enumerate()
+        .find_map(|(at, payload)| depacketizer.push(at as u8, payload, at == last))
 }
 
 /// Turns the camera's pictures into the target's, each within what the reservation carries.
@@ -984,6 +1021,27 @@ mod tests {
                 .iter()
                 .all(|payload| payload.len() <= FRAME - HEADER)
         );
+    }
+
+    /// The self view shows each picture as a listener decodes it, and none that lost a frame.
+    #[test]
+    fn the_self_view_shows_what_a_listener_sees() {
+        let mut planes = Planes::black(1280, 720);
+        for (at, luma) in planes.luma.iter_mut().enumerate() {
+            *luma = ((at % 1280) / 5 + (at / 1280) / 3) as u8;
+        }
+        let mut coded = Vec::new();
+        Encoder::new(QUALITY).encode(&planes, &mut coded);
+        let payloads = jpeg::packetize(&coded, FRAME - HEADER).expect("packetizes");
+        assert!(payloads.len() > 2, "{} payloads", payloads.len());
+        let shown = reassembled(&payloads).expect("goes back together");
+        assert_eq!(mjpeg::decode(&shown), mjpeg::decode(&coded));
+        let parts = jpeg::parts(&shown).expect("a JPEG listeners read");
+        assert_eq!((parts.width, parts.height), (1280, 720));
+        let mut lost = payloads.clone();
+        lost.remove(1);
+        assert_eq!(reassembled(&lost), None);
+        assert_eq!(reassembled(&[]), None);
     }
 
     /// plaa's leftover Offer becomes its camera, muted with no holder; once only.

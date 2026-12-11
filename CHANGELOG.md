@@ -26,6 +26,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   ~/.local/state/avb-endpointd/cameras.toml.
 - A video output plaa's Send a camera left offering its formats sends
   plaa's camera instead, muted.
+- A video output sending a camera also shows its pictures on this
+  computer, as a PipeWire camera named "<entity> <stream> (self)", so a
+  call app can show its own picture. It shows the MJPEG pictures the
+  output sends while it sends them, and opening it opens no camera. The
+  status gives its node as the capture's `self_view`.
 
 ### Changes
 
