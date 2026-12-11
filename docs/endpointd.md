@@ -813,6 +813,13 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   is still going, is left out and counted. After one, H.264 waits for the
   next key picture.
 - **No wake:** an output sending a camera wakes no app.
+- **One format for all:** while the output streams to anyone it keeps
+  its format, refusing another (Milan, 5.4.2.7), and a new listener
+  follows it. avb-media, which plaa and foon bind through, changes it
+  only for a call's bind: it unbinds the other listeners, sets the
+  format, binds the call, then binds the others again, each in its own
+  format that takes the new one (the user, 2026-12-11, "Yes, build
+  both"). Any other bind, or a format asked alone, leaves it as it is.
 - **Seeing it here:** while a video output has `capture` and PipeWire
   runs, the daemon lists a camera for this computer's apps, "<entity>
   <stream> (self)", PipeWire node `avb-<entity ID>-self-<output, from

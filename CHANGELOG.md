@@ -42,6 +42,10 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 ### Changes
 
+- avb-media binds a listener to a talker already streaming to others in
+  the format the talker sends, rather than unbinding the others to set
+  the one asked, so a viewer never cuts a call. A call's own bind still
+  sets its format, binding the others again after it.
 - The Call output mutes the moment the app taking the entity's calls
   leaves the session bus, as the bus's NameOwnerChanged signal says. It
   used to wait for two checks 2 s apart, which could leave the

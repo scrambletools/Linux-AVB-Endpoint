@@ -57,6 +57,18 @@ enum Step {
     Bind(End, End),
 }
 
+/// The listeners other than `listener` that a talker bound to those
+/// `bound` unbinds to take another format and binds again after; none,
+/// where it streams to others and the bind isn't a call's, which wins.
+fn moving(bound: &[End], listener: Option<End>, call: bool) -> Option<Vec<End>> {
+    let others: Vec<End> = bound
+        .iter()
+        .copied()
+        .filter(|other| Some(*other) != listener)
+        .collect();
+    (others.is_empty() || call).then_some(others)
+}
+
 /// Why a command did not do what it asked, as Network Audio says it.
 fn failure(outcome: Outcome) -> String {
     match outcome {
@@ -531,11 +543,14 @@ impl Runtime {
         match input {
             Input::Avtp(source, bytes) => self.heard(now, source, &bytes),
             Input::Connect(talker, listener, format) => {
-                self.connect(now, talker, listener, format);
+                self.connect(now, talker, listener, format, false);
             }
             Input::TalkerFormat(talker, format) => {
                 self.failure = None;
-                let steps = self.talker_steps(talker, Some(format));
+                let (steps, _) = self.talker_steps(talker, Some(format), None, false);
+                if steps.is_empty() && self.keeps_format(talker, format) {
+                    self.failure = Some("it streams to others, so its format stays".into());
+                }
                 self.next_step(now, steps);
             }
             Input::Disconnect(listener) => {
@@ -665,10 +680,19 @@ impl Runtime {
     /// Binds `listener` to `talker` in `format`, or in the talker's: the
     /// talker's output, then the listener's input, set to it first where
     /// they are in another and can take it, as Milan listeners take a
-    /// stream only in their own format.
-    fn connect(&mut self, now: Instant, talker: End, listener: End, format: Option<StreamFormat>) {
+    /// stream only in their own format. A talker streaming to others
+    /// keeps its format, the listener following it, unless the bind is a
+    /// call's (`call`): then the others take the new format after it.
+    fn connect(
+        &mut self,
+        now: Instant,
+        talker: End,
+        listener: End,
+        format: Option<StreamFormat>,
+        call: bool,
+    ) {
         self.failure = None;
-        let mut steps = self.talker_steps(talker, format);
+        let (mut steps, moved) = self.talker_steps(talker, format, Some(listener), call);
         let bound = self
             .controller
             .model(listener.0)
@@ -680,14 +704,38 @@ impl Runtime {
         // send in another format than it was asked.
         steps.push_back(Step::Follow(talker, listener));
         steps.push_back(Step::Bind(talker, listener));
+        for other in moved {
+            steps.push_back(Step::Follow(talker, other));
+            steps.push_back(Step::Bind(talker, other));
+        }
         self.next_step(now, steps);
+    }
+
+    /// Whether `talker` sends in another format than `format`, which it
+    /// offers, and so keeps its own as it streams to others.
+    fn keeps_format(&self, talker: End, format: StreamFormat) -> bool {
+        self.controller
+            .model(talker.0)
+            .and_then(|model| model.streams(false).find(|stream| stream.index == talker.1))
+            .is_some_and(|stream| {
+                stream.current_format != format && stream.formats().any(|offered| offered == format)
+            })
     }
 
     /// The steps that set `talker`'s output to `format`, where it sends
     /// in another and offers it: none where it sends in it already, or
-    /// none is given.
-    fn talker_steps(&self, talker: End, format: Option<StreamFormat>) -> VecDeque<Step> {
+    /// none is given, or it streams to others than `listener` and the
+    /// bind isn't a call's. With them, the others it unbinds, to be bound
+    /// again.
+    fn talker_steps(
+        &self,
+        talker: End,
+        format: Option<StreamFormat>,
+        listener: Option<End>,
+        call: bool,
+    ) -> (VecDeque<Step>, Vec<End>) {
         let mut steps = VecDeque::new();
+        let mut moved = Vec::new();
         let sent = self.controller.model(talker.0).and_then(|model| {
             model
                 .streams(false)
@@ -699,12 +747,17 @@ impl Runtime {
             && wanted != *current
             && formats.contains(&wanted)
         {
+            let bound = self.bound_to(talker);
+            let Some(others) = moving(&bound, listener, call) else {
+                return (steps, moved);
+            };
             // A talker takes another format only while it streams to none,
             // and a listener only unbound (Milan, 5.4.2.7): those it sends
             // to let go first, as Connect says.
-            for bound in self.bound_to(talker) {
+            for bound in bound {
                 steps.push_back(Step::Unbind(bound));
             }
+            moved = others;
             // At another rate than the talker runs at, its audio unit
             // goes there first, as controllers change rates.
             if let Some(rate) = wanted.sample_rate()
@@ -726,7 +779,7 @@ impl Runtime {
                 wanted,
             ));
         }
-        steps
+        (steps, moved)
     }
 
     /// The stream inputs bound to `talker`'s output, as the controller
@@ -1304,7 +1357,7 @@ impl Runtime {
         for bind in binds {
             match bind {
                 Bind::Connect(talker, listener, format) => {
-                    self.connect(now, talker, listener, format);
+                    self.connect(now, talker, listener, format, true);
                 }
                 Bind::Disconnect(listener) => {
                     self.unbinds
@@ -1651,5 +1704,35 @@ mod tests {
             None
         );
         assert_eq!(notifier(&[0xfa, 0], CONTROLLER), None);
+    }
+
+    /// A talker streaming to others keeps its format for a viewer's bind,
+    /// but a call's takes it, the others bound again after; one streaming
+    /// to none, or only to the listener binding, takes any.
+    #[test]
+    fn a_call_moves_a_talker_others_listen_to() {
+        let call = (EntityId(0xd011_e5ff_7097_f544), 1);
+        let viewer = (EntityId(0x0011_22ff_fe33_4455), 0);
+        assert_eq!(moving(&[], Some(call), false), Some(Vec::new()));
+        assert_eq!(moving(&[call], Some(call), false), Some(Vec::new()));
+        assert_eq!(
+            moving(&[viewer], Some(call), false),
+            None,
+            "the viewer keeps it"
+        );
+        assert_eq!(
+            moving(&[call], Some(viewer), false),
+            None,
+            "a viewer cuts no call"
+        );
+        assert_eq!(
+            moving(&[viewer, call], Some(call), true),
+            Some(vec![viewer])
+        );
+        assert_eq!(
+            moving(&[viewer], None, false),
+            None,
+            "nor does a format asked alone"
+        );
     }
 }
