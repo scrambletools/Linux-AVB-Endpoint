@@ -34,6 +34,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 ### Changes
 
+- The Call output mutes the moment the app taking the entity's calls
+  leaves the session bus, as the bus's NameOwnerChanged signal says. It
+  used to wait for two checks 2 s apart, which could leave the
+  microphone open for up to 6 s. The checks stay for when the signal
+  can't be had.
 - `new_stream_id_on_change` is on by default. A talker whose
   reservation changes, in frame size, frames each interval or class,
   goes on at once under another of its stream IDs. It used to declare

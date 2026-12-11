@@ -1223,15 +1223,29 @@ impl Endpoint {
     /// The bus name of the app taking its calls, where calls wake it by
     /// D-Bus and its call output is unmuted: what the daemon watches.
     fn call_watch(&self) -> Option<String> {
-        let call = self.config.call.as_ref()?;
-        let Some(crate::wake::Wake::DBus(bus)) = crate::wake::Wake::parse(&call.wake) else {
-            return None;
-        };
+        let bus = self.call_bus()?;
         self.streams
             .iter()
             .take(self.configured)
             .any(|stream| stream.call && stream.direction == Direction::Out && !stream.muted)
             .then_some(bus)
+    }
+
+    /// The bus name of the app taking its calls, where a D-Bus app takes them.
+    fn call_bus(&self) -> Option<String> {
+        let call = self.config.call.as_ref()?;
+        match crate::wake::Wake::parse(&call.wake)? {
+            crate::wake::Wake::DBus(bus) => Some(bus),
+            _ => None,
+        }
+    }
+
+    /// Why its call output is to be muted at once: the bus said the name of the app taking its calls lost its owner while it was unmuted.
+    fn call_app_lost(&self, names_gone: &[String]) -> Option<String> {
+        let bus = self.call_watch()?;
+        names_gone
+            .contains(&bus)
+            .then(|| format!("dbus:{bus} lost its owner"))
     }
 
     /// Whether its call input is bound and listening, as in a call.
@@ -3745,25 +3759,38 @@ impl Runtime {
     /// look while it is, where the last check has been answered.
     fn watch_call_apps(&mut self) {
         let now = std::time::Instant::now();
+        if self
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.call_bus().is_some())
+        {
+            crate::wake::monitor_owners();
+        }
         for index in 0..self.endpoints.len() {
             let endpoint = &mut self.endpoints[index];
             if let Some(because) = endpoint.call_app_gone(now) {
-                endpoint.mute_call(&because);
-                let instance = endpoint.config.instance_at(endpoint.place);
-                if let Some(entry) = self.config.endpoints.get_mut(endpoint.place) {
-                    entry.set_call_muted(true);
-                }
-                self.write_back(|file| {
-                    if let Some(entry) = file.entity_mut(instance) {
-                        entry.set_call_muted(true);
-                    }
-                });
+                self.mute_call_output(index, &because);
             } else if let Some(bus) = endpoint.call_watch()
                 && endpoint.call_app.check(&bus)
             {
                 endpoint.call_checked = Some(now);
             }
         }
+    }
+
+    /// Mutes endpoint `index`'s call output, in place and in the file, the journal saying `because`.
+    fn mute_call_output(&mut self, index: usize, because: &str) {
+        let endpoint = &mut self.endpoints[index];
+        endpoint.mute_call(because);
+        let instance = endpoint.config.instance_at(endpoint.place);
+        if let Some(entry) = self.config.endpoints.get_mut(endpoint.place) {
+            entry.set_call_muted(true);
+        }
+        self.write_back(|file| {
+            if let Some(entry) = file.entity_mut(instance) {
+                entry.set_call_muted(true);
+            }
+        });
     }
 
     /// Starts or stops every camera output's capture as its listeners, mute and stream say.
@@ -3956,9 +3983,18 @@ impl Runtime {
         }
     }
 
-    /// Drops the camera holders whose bus names the bus monitor said lost their owner.
+    /// Mutes the call outputs and drops the camera holders whose apps' bus names the bus monitor said lost their owner.
     fn take_names_gone(&mut self) {
-        for name in crate::wake::names_gone() {
+        let names = crate::wake::names_gone();
+        if names.is_empty() {
+            return;
+        }
+        for index in 0..self.endpoints.len() {
+            if let Some(because) = self.endpoints[index].call_app_lost(&names) {
+                self.mute_call_output(index, &because);
+            }
+        }
+        for name in names {
             let holder = format!("dbus:{name}");
             if self.holders.contains_key(&holder) {
                 self.holder_gone(&holder, "its bus name lost its owner");
@@ -8939,6 +8975,45 @@ mod tests {
         assert_eq!(gone.look(true, Closed, 8, true), None);
         assert_eq!(gone.look(true, Unknown, 9, false), None);
         assert_eq!(gone.look(true, Closed, 10, false), Some(NoOwner));
+    }
+
+    /// The call output mutes at once as the bus says the call app's name lost its owner, and for no other name.
+    #[test]
+    fn a_call_output_mutes_as_its_app_name_loses_its_owner() {
+        let mut unmuted = StreamConfig::call_stream(Direction::Out);
+        unmuted.muted = false;
+        let streams = vec![unmuted, StreamConfig::call_stream(Direction::In)];
+        let mut desk = endpoint(streams);
+        let gone = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(
+            desk.call_app_lost(&gone(&["run.foon"])),
+            None,
+            "takes no calls"
+        );
+        desk.config.call = Some(crate::config::CallConfig {
+            name: "Desk".into(),
+            wake: "dbus:run.foon".into(),
+            unknown: crate::config::Unknown::default(),
+        });
+        assert_eq!(
+            desk.call_app_lost(&gone(&["run.plaa", "org.example"])),
+            None
+        );
+        let because = desk
+            .call_app_lost(&gone(&["run.plaa", "run.foon"]))
+            .expect("lost");
+        assert_eq!(because, "dbus:run.foon lost its owner");
+        desk.mute_call(&because);
+        assert!(desk.streams[0].muted);
+        assert_eq!(
+            desk.call_app_lost(&gone(&["run.foon"])),
+            None,
+            "muted already"
+        );
+        desk.config.call.as_mut().unwrap().wake = "unit:foon.service".into();
+        assert_eq!(desk.call_bus(), None, "a unit has no bus name");
     }
 
     /// An entity whose call app leaves the bus mid-call has its call

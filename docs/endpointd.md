@@ -971,9 +971,16 @@ call = true
   the call output, so it is silent unless the app has a call it
   answered (plaa, John 2026-12-06). `set_call` adds it muted, and the
   app unmutes it for an answered call and mutes it as the call ends.
-  Should the app die mid-call, the daemon mutes it: while it is
-  unmuted, the daemon asks the session bus every 2 s whether the call's
-  `wake` name has an owner, and once two looks in a row find none, or
+  Should the app die mid-call, the daemon mutes it at once: while the
+  entity takes calls it follows the session bus's NameOwnerChanged
+  signals, and as the call's `wake` name loses its owner while the
+  output is unmuted, it mutes the output in place and writes `muted =
+  true` into the file, the journal saying "<entity> Call: muted,
+  dbus:<name> lost its owner" (John 2026-12-11, "build the instant mic
+  mute too"). Where the signals can't be had, the 2 s looks catch it:
+  while the output is unmuted, the daemon asks the session bus every 2 s
+  whether the call's `wake` name has an owner, and once two looks in a
+  row find none, or
   the first where no answer since the daemon started said it had one,
   it mutes the output in place and writes `muted = true` into the file,
   the journal saying "<entity> Call: muted, dbus:<name> has no owner".
