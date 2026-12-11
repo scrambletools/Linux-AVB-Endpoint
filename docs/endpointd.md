@@ -1004,7 +1004,10 @@ call = true
   `EndpointConfig::set_call_least_delay` sets, plays it at least that
   long after them, in place, so an app can hold the sound back to its
   pictures; the journal says "<entity> <stream>: plays at least N ms
-  after presentation".
+  after presentation". A call app using avb-media mutes the Call output
+  and takes `least_delay` off as it starts and as it stops, so one
+  killed mid-call leaves its delay only until it starts again, as the
+  next ring starts it.
 - **Who sets it:** `EndpointConfig::set_call(Some((name, wake)))`, or
   `None` to stop. A change of name or wake takes effect in place; adding
   or taking away the call streams changes the entity's model, its other

@@ -252,7 +252,7 @@ pub fn mute_call(interface: &str, muted: bool) {
         });
 }
 
-/// Mutes the Call output on `interface` and drops its Call input's least delay as plaa stops.
+/// Mutes the Call output on `interface` and drops its Call input's least delay, as the app taking calls starts and stops.
 pub fn end_call_before_going(interface: &str) {
     let _turn = CALL_MUTING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, last)) = CALL_MUTES
@@ -270,7 +270,7 @@ pub fn end_call_before_going(interface: &str) {
         }
     });
     if let Err(error) = edited {
-        eprintln!("plaa: could not end the call on {interface}: {error}");
+        eprintln!("avb-media: could not end the call on {interface}: {error}");
     }
 }
 
@@ -281,7 +281,7 @@ fn write_call_muted(interface: &str, muted: bool) {
         }
     });
     if let Err(error) = edited {
-        eprintln!("plaa: could not mute the call on {interface}: {error}");
+        eprintln!("avb-media: could not mute the call on {interface}: {error}");
     }
 }
 
@@ -406,7 +406,9 @@ impl AudioErrors {
                     }
                 });
                 if let Err(error) = edited {
-                    eprintln!("plaa: could not delay the call's sound on {interface}: {error}");
+                    eprintln!(
+                        "avb-media: could not delay the call's sound on {interface}: {error}"
+                    );
                 }
             });
     }

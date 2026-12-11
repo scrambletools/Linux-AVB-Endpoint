@@ -48,6 +48,9 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 ### Fixes
 
+- A call app killed mid-call no longer leaves its sound delay on the
+  Call input. avb-media clears it, and mutes the Call output, as the
+  app starts as well as when it stops.
 - A stream added ahead of others, as the call output plaa adds ahead of
   the pool talkers, gave each stream after it the stream ID another
   stream had moments before. A bridge still holding the old stream's

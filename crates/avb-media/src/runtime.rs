@@ -469,6 +469,11 @@ impl Runtime {
         #[cfg(target_os = "macos")]
         self.open_local();
         self.controller.discover(None);
+        // A call an app killed mid-call left ends before this one takes calls.
+        #[cfg(target_os = "linux")]
+        if self.takes_calls {
+            crate::daemon::end_call_before_going(&self.interface);
+        }
         self.with_extension(|extension, cx| extension.start(cx));
         self.publish();
         while !self.stop.load(Ordering::Relaxed) {
@@ -480,7 +485,7 @@ impl Runtime {
             }
             self.turn();
         }
-        // A call under way ends as plaa stops, its streams' settings left as between calls.
+        // A call under way ends as the app stops, its streams' settings left as between calls.
         self.with_extension(|extension, cx| extension.stop(cx));
         #[cfg(target_os = "linux")]
         if self.takes_calls {
