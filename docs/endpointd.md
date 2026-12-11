@@ -804,9 +804,11 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   `h264_call_ready` (Constrained Baseline at level 4.0 or lower, as calls
   need). `features` lists `video-capture`.
 - **H.264 profiles:** only a camera's SPS says its profile and level, so
-  the first time the daemon sees a camera it streams the camera's H.264
-  for up to 2 s (the user, 2026-12-11, "Yes, probe once"), never while
-  sending it. The answer goes in ~/.local/state/avb-endpointd/cameras.toml,
+  the first time an output names a camera in `capture`, the daemon
+  streams the camera's H.264 for up to 2 s (the user, 2026-12-11, "Yes,
+  probe once" and "Only named cameras"), never while sending it. A camera
+  no output names is never opened to stream. The answer goes in
+  ~/.local/state/avb-endpointd/cameras.toml,
   which the user's daemons share, keyed by the camera's USB vendor,
   product, serial and firmware and the mode probed. Another camera, new
   firmware or another mode is probed again. A failed probe is tried once

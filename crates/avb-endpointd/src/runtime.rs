@@ -3943,7 +3943,7 @@ impl Runtime {
         }
     }
 
-    /// Lists the computer's cameras again where they changed, keeps the H.264 profiles sending found, and probes one camera's once where nothing has.
+    /// Lists the computer's cameras again where they changed, keeps the H.264 profiles sending found, and probes one an output names once where nothing has.
     fn watch_cameras(&mut self) {
         let listed = crate::v4l2::by_id();
         if !listed
@@ -4010,11 +4010,18 @@ impl Runtime {
             return;
         }
         self.probing = None;
+        let named: Vec<PathBuf> = self
+            .endpoints
+            .iter()
+            .flat_map(|endpoint| endpoint.streams.iter().take(endpoint.configured))
+            .filter_map(|stream| stream.capture_device().map(PathBuf::from))
+            .collect();
         for seen in &self.local_cameras {
             let Some(mode) = crate::capture::h264_mode(&seen.camera.modes) else {
                 continue;
             };
-            if self.probes.find(&seen.identity, mode).is_some()
+            if !named.contains(&seen.path)
+                || self.probes.find(&seen.identity, mode).is_some()
                 || sending.iter().any(|(device, _)| device == &seen.path)
                 || !self
                     .probes_tried

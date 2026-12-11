@@ -22,7 +22,7 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   and mutes as the last one leaves the session bus. `video_lag_ns` delays
   its pictures for lip sync. The status gains the stream's `capture` and
   `[[local_camera]]`, with each camera's H.264 profile and level, which
-  the daemon probes once per camera and keeps in
+  the daemon probes once for each camera an output names and keeps in
   ~/.local/state/avb-endpointd/cameras.toml.
 - A video output plaa's Send a camera left offering its formats sends
   plaa's camera instead, muted.
