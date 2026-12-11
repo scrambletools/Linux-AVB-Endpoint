@@ -26,9 +26,7 @@ pub struct Port {
     /// port whose neighbour declares the talker's class; elsewhere the
     /// port is the edge of that class's domain.
     domains: [Domain; 2],
-    /// The VLAN of each stream the endpoints listen to, which the port
-    /// declares through MVRP beside VLAN 2, so a bridge passes the stream
-    /// on to it (AVB Core CORE-21).
+    /// Each listened stream's VLAN, declared through MVRP (AVB Core CORE-21).
     listening: HashMap<u64, u16>,
 }
 
@@ -42,8 +40,7 @@ impl Port {
         }
     }
 
-    /// The VLANs the port declares for the streams it listens to, beside
-    /// VLAN 2.
+    /// The VLANs the port declares for the streams it listens to, beside VLAN 2.
     fn listener_vlans(&self) -> BTreeSet<u16> {
         self.listening
             .values()
@@ -52,12 +49,10 @@ impl Port {
             .collect()
     }
 
-    /// Declares the VLAN of `stream`, which the endpoints listen to on
-    /// `vlan`, or with `None` no longer, and withdraws a VLAN no stream
-    /// listened to uses any more. A talker's VLAN of 0 is its SR class's,
-    /// VLAN 2, which the port declares anyway.
+    /// Declares `vlan` through MVRP while the endpoints listen to `stream` on it; `None` stops.
     pub fn listen_on(&mut self, since: Duration, stream: u64, vlan: Option<u16>) {
         let before = self.listener_vlans();
+        // A talker's VLAN of 0 is its SR class's.
         match vlan.filter(|&vlan| vlan != 0) {
             Some(vlan) => {
                 self.listening.insert(stream, vlan);
@@ -85,9 +80,7 @@ impl Port {
         }
     }
 
-    /// Withdraws VLAN 2, the streams' VLANs and the SR classes, as the
-    /// port leaves AVB for AVB Lite: the one time the endpoints no longer
-    /// need them.
+    /// Withdraws VLAN 2, the streams' VLANs and the SR classes as the port moves to AVB Lite.
     pub fn leave(&mut self, since: Duration) {
         for vlan in self.listener_vlans() {
             self.mvrp.withdraw(since, mvrp::VID, &mvrp::value(vlan));
@@ -258,9 +251,7 @@ mod tests {
         );
     }
 
-    /// A stream the endpoints listen to on another VLAN than 2 has that
-    /// VLAN declared through MVRP, once for all its streams, until the
-    /// last stops; VLAN 2 and a talker's 0, its SR class's, add nothing.
+    /// One declaration per VLAN until its last stream stops; VLAN 2 and 0 add nothing.
     #[test]
     fn a_listened_streams_vlan_is_declared_while_it_is_listened_to() {
         let mut port = Port::new(11);

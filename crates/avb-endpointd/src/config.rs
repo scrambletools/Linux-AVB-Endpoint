@@ -47,14 +47,7 @@ pub struct Config {
     /// whose VLANs cannot be set up (AVB Lite profile, 7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_vlan: Option<u16>,
-    /// Whether a talker whose reservation changes with its format, in
-    /// frame size, frames each interval or class, goes on at once under
-    /// another of its stream IDs, which no bridge holds anything of. It is
-    /// for bridges that keep the first reservation they registered for a
-    /// stream ID while it stays declared and queue the stream by it, as
-    /// the MOTU switch does. On by default; `false` has a talker move
-    /// only when its stream grows, and otherwise declare again on the
-    /// same ID 2 s after withdrawing it, the default up to 0.5.0.
+    /// Whether a talker whose reservation changes moves at once to another of its stream IDs.
     #[serde(skip_serializing_if = "is_true")]
     pub new_stream_id_on_change: bool,
     /// Which listener inputs on other devices get a sink here: every
@@ -1621,8 +1614,7 @@ mod tests {
         config.endpoints.into_iter().next().expect("an endpoint")
     }
 
-    /// A talker moves to another stream ID on any change unless the file
-    /// says otherwise, and a file saying so keeps it through a write.
+    /// It's on unless the file says otherwise, and a file's `false` stays through a write.
     #[test]
     fn a_new_stream_id_on_change_is_the_default() {
         let none: Config = toml::from_str("").expect("parses");

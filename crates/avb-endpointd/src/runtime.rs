@@ -340,15 +340,7 @@ impl Reservation {
     }
 }
 
-/// What an output that went away left with a bridge: which of its index's
-/// stream IDs it sent and when each was last given up, and what it
-/// declared. A stream that comes in its place within [`GROWN_MOST`] and
-/// asks for anything else takes another of the IDs, as a bridge keeps a
-/// stream ID's value while any registration of it lasts and fails a
-/// talker declaring another under it (Talker Failed, code 16): the
-/// PreSonus switch failed the call output that took a pool output's index,
-/// and the pool output that took the video output's, for hours
-/// (2026-12-09).
+/// What a bridge may still hold of an output that went away.
 #[derive(Debug, Clone, Copy)]
 struct Retired {
     generation: u8,
@@ -357,8 +349,7 @@ struct Retired {
 }
 
 impl Retired {
-    /// Whether `declaration` asks a bridge for what this declared, its
-    /// stream ID aside.
+    /// Whether `declaration` asks a bridge for what this declared, its stream ID aside.
     fn declared_as(&self, declaration: &TalkerDeclaration) -> bool {
         let first_value = |declared: &TalkerDeclaration| {
             (
@@ -374,11 +365,7 @@ impl Retired {
         first_value(&self.declared) == first_value(declaration)
     }
 
-    /// The generation a stream new at its index takes, and whether it
-    /// waits for the bridge to let this one's value go first: this one's,
-    /// where the new asks for the same; else the next not given up within
-    /// [`GROWN_MOST`]; else, every other given up lately, this one's once
-    /// the bridge let its value go.
+    /// The generation for a stream new at its index, and whether it waits for the bridge.
     fn next_for(&self, declaration: &TalkerDeclaration, since: Duration) -> (u8, bool) {
         if self.declared_as(declaration) {
             return (self.generation, false);
@@ -391,14 +378,7 @@ impl Retired {
             .map_or((self.generation, true), |generation| (generation, false))
     }
 
-    /// When a stream going on under `generation` in this place may
-    /// declare: at once under the place's last stream ID, which it
-    /// declares just as before; under another, `REDECLARE` after the last
-    /// was withdrawn. A bridge holds a withdrawn stream ID, and its
-    /// destination address, which follows the place, for a while after
-    /// its Leave: the PreSonus switch held one 1.2 s and failed the
-    /// stream declared under the next ID meanwhile as using that address
-    /// (code 5), for as long as it stayed declared (2026-12-10).
+    /// When a stream going on under `generation` here may declare, or `None` for at once.
     fn declare_after(&self, generation: u8, since: Duration) -> Option<Duration> {
         (generation != self.generation)
             .then(|| self.given_up[usize::from(self.generation)].unwrap_or(since) + REDECLARE)
@@ -413,12 +393,7 @@ impl Retired {
     }
 }
 
-/// When an output a change to the file made or carried on declares: now,
-/// or later where it was waiting already for a bridge to let an old
-/// declaration go. Each change made every output declare at once, so plaa
-/// writing the file again a second after moving a stream had the moved
-/// one declared before the bridge let its place's old one go, and the
-/// PreSonus failed it with code 5 (2026-12-10).
+/// When an output declares after a change to the file: now, or later if it was already waiting.
 fn declare_now_or_later(waiting: Option<Duration>, since: Duration) -> Option<Duration> {
     Some(waiting.map_or(since, |at| at.max(since)))
 }
@@ -1626,8 +1601,7 @@ pub struct Runtime {
     /// declared at the latest.
     shared_bandwidth: HashMap<u64, u64>,
     shared_held: HashMap<u64, (u32, Duration)>,
-    /// The outputs that went away as their entity's streams changed or it
-    /// stopped, by entity and index, while a bridge may hold their streams.
+    /// Outputs that went away, by entity and index, while a bridge may still hold their streams.
     retired: HashMap<(EntityId, u16), Retired>,
     /// The interface's counters, as every endpoint on it reports them for
     /// its AVB_INTERFACE: how often the link came up and went down, and
@@ -3480,8 +3454,7 @@ impl Runtime {
         made.entity.take_over(now, &earlier.entity);
         made.entity
             .carry_streams(&earlier.entity, &outputs, &inputs);
-        // A talker carried on sends under the stream ID of its generation,
-        // which the made entity, starting from the first, says too.
+        // Carried talkers keep their generation's stream ID in the made entity.
         for &at in &outputs {
             let generation = made.outputs[usize::from(at)].generation;
             if let Some((stream_id, _)) = made.entity.output_stream(at)
@@ -4492,9 +4465,7 @@ impl Runtime {
         }
     }
 
-    /// Notes the outputs of endpoint `index` that go away, all but those
-    /// at `kept`, that declared their streams to a bridge: what a stream
-    /// new at their index must not declare under the same stream ID.
+    /// Notes what a bridge may hold of endpoint `index`'s outputs going away, all but `kept`.
     fn retire_outputs(&mut self, index: usize, kept: &[u16]) {
         if self.lite.is_some() {
             return;
@@ -4524,10 +4495,7 @@ impl Runtime {
         }
     }
 
-    /// Gives each output new at an index where another went away lately
-    /// a stream ID no bridge holds another value for, as
-    /// [`Retired::next_for`] picks it; one that waits does as a talker
-    /// whose reservation changed.
+    /// Gives outputs new where another went away lately the stream ID [`Retired::next_for`] picks.
     fn renumber_retired(&mut self, since: Duration) {
         self.retired.retain(|_, retired| retired.lasts(since));
         if self.lite.is_some() || self.retired.is_empty() {
@@ -4558,8 +4526,7 @@ impl Runtime {
             output.generation = generation;
             output.given_up = retired.given_up;
             output.given_up[usize::from(generation)] = None;
-            // Under the old stream ID a bridge may still hold the old
-            // reservation; under another it holds nothing.
+            // Only under the old stream ID may a bridge still hold the old reservation.
             output.declared =
                 (generation == retired.generation).then(|| Reservation::of(&retired.declared));
             if waits {
@@ -7872,13 +7839,6 @@ mod tests {
         assert!(!moves(&esp_amp, &moved, false));
     }
 
-    /// A stream new at an output's index, where another went away
-    /// moments before, as plaa's call output took a pool output's index:
-    /// one asking for anything else goes on under another of the index's
-    /// stream IDs, one asking for the same under the old one, and one that
-    /// finds every other given up lately waits for the bridge. Under
-    /// another ID it declares only once the bridge has let the last go,
-    /// with the destination address the place keeps.
     #[test]
     fn a_new_stream_in_a_lately_retired_place_takes_another_stream_id() {
         let declared = |max_frame_size: u16, priority: u8| TalkerDeclaration {
@@ -7903,8 +7863,7 @@ mod tests {
         };
         // The call output, in the pool output's place: the next ID.
         assert_eq!(retired.next_for(&call, since), (1, false));
-        // The same stream back in its place, its ID back too, even with
-        // another stream ID of its own.
+        // The same stream back in its place gets its old ID, whatever stream ID it brings.
         let mut back = pool;
         back.stream_id = 0xa010_a3a8_113f_7041;
         assert_eq!(retired.next_for(&back, since), (0, false));
@@ -7912,8 +7871,7 @@ mod tests {
         let mut elsewhere = pool;
         elsewhere.destination = MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb8]);
         assert_eq!(retired.next_for(&elsewhere, since), (1, false));
-        // Generations given up lately are passed over, and those given up
-        // longer ago than a bridge keeps them taken again.
+        // Generations given up within GROWN_MOST are passed over; older ones are free again.
         let churned = Retired {
             generation: 1,
             given_up: [
@@ -7945,8 +7903,7 @@ mod tests {
             ..churned
         };
         assert_eq!(after.next_for(&call, since), (0, false));
-        // Under the place's last ID at once; under another, its first
-        // included, once the last ID's Leave has gone through the bridge.
+        // At once under the place's last ID; under any other, REDECLARE after it was given up.
         assert_eq!(retired.declare_after(0, since), None);
         assert_eq!(
             retired.declare_after(1, since + Duration::from_secs(1)),

@@ -14,11 +14,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 ### Changes
 
-- `new_stream_id_on_change` is on by default: a talker whose
+- `new_stream_id_on_change` is on by default. A talker whose
   reservation changes, in frame size, frames each interval or class,
-  goes on at once under another of its stream IDs, rather than declaring
-  again on the same one 2 s after withdrawing it, which a bridge keeping
-  the old reservation queued by the old one. A file saying
+  goes on at once under another of its stream IDs. It used to declare
+  again on the same one 2 s after withdrawing it, and a bridge that
+  kept the old reservation queued the stream by that. A file saying
   `new_stream_id_on_change = false` keeps the old way.
 
 ### Fixes
@@ -30,10 +30,10 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   Failed, code 16) for as long as it stayed declared, so a call's voice
   never reached the other side. Such a stream now goes on under another
   of its place's stream IDs, unless it asks for just what the old one
-  did, and declares it 2 s after the old one was withdrawn: the stream
-  keeps its place's destination address, which a bridge holds for the
-  old stream ID a while after it leaves, and the PreSonus failed a new
-  stream ID declared meanwhile as using that address (code 5).
+  did, and declares 2 s after the old one was withdrawn. It keeps its
+  place's destination address, which a bridge holds for the old stream
+  ID a while after it leaves; the PreSonus failed a new stream ID
+  declared meanwhile as using that address (code 5).
 - An input listening to a stream on another VLAN than 2 now declares
   that VLAN through MVRP while it listens, so a bridge passes the stream
   on to this computer (AVB Core CORE-21). Streams on VLAN 2, the SR

@@ -222,10 +222,10 @@ Rules for changing it:
   configuration file's inode. Without it, an app writing a stale copy
   loses another writer's change.
 - **Writes** are by atomic rename.
-- **What the daemon writes:** a stream's format, transit time, clock
-  source, mappings and binding, into the file's stream of the same
-  direction and name. The rest of each stream stays as the file has it,
-  so an app's change the daemon hasn't read yet stays.
+- **What the daemon writes:** only a stream's format, transit time,
+  clock source, mappings and binding, into the file's stream of the
+  same direction and name. It leaves the rest of each stream as the
+  file has it, so an app's change the daemon hasn't read yet isn't lost.
 - **Change detection:** the daemon watches the folder with inotify,
   which catches writes within one timestamp tick that the mtime check
   misses. It keeps the two-second check as a fallback.
@@ -1292,35 +1292,35 @@ count, such as a 6-channel amp input, connects as it is set (the user,
     switch went on reserving a stream that changed from 32 channels in
     class A to 2 in class B as class A for over an hour, so the next
     bridge held the class B frames to its 1 Mbit/s class B floor and
-    dropped most of them. So a talker moves to its next stream ID
-    whenever its frame size, frames each interval or class change,
-    smaller as well as larger: `new_stream_id_on_change`, on by default
-    since the release after 0.5.0 (0.3.5 to 0.5.0 had it off unless the
-    file said `true`). `new_stream_id_on_change = false` in the file has
-    a talker move only when its stream grows.
+    dropped most of them. With `new_stream_id_on_change` a talker moves
+    to its next stream ID whenever its frame size, frames each interval
+    or class change, smaller as well as larger. It is on by default from
+    the release after 0.5.0; 0.3.5 to 0.5.0 had it off unless the file
+    said `true`. `new_stream_id_on_change = false` in the file has a
+    talker move only when its stream grows.
   - **A new stream in another's place:** a stream's ID follows its
     output's index, so a stream added ahead of others, as the call
     output plaa adds ahead of the pool talkers, gives each one after it
     the index, and the stream ID, another stream had. Declared at once
     under that ID, it met a bridge that still held the old stream's
-    value: the PreSonus switch failed the call output, in a pool
+    value. The PreSonus switch failed the call output, in a pool
     talker's place, and a pool talker, in the video output's, with
     Talker Failed code 16 ("Changes in FirstValue for a registered
-    StreamID"), for hours, so a call's voice never left this computer
-    (2026-12-09). Since then a stream new at an index where another
-    went away within 32 s goes on under the old one's stream ID only
-    where it asks a bridge for just what that one did; else under the
-    next of the index's four stream IDs not given up in that time; else,
-    every other given up lately, under the old one's once the bridge
-    let it go, as a changed reservation waits. Under another stream ID
-    it declares 2 s after the old one was withdrawn: it keeps the
-    index's destination address, and a bridge holds the old stream ID,
-    with that address, a while after its Leave. The PreSonus held one
-    1.2 s and failed the stream declared under the next ID meanwhile
-    with code 5 ("Destination address already in use") for as long as
-    it stayed declared (2026-12-10). The daemon keeps all this only
-    while it runs: one restarted onto a file whose outputs moved
-    declares them at once, as before.
+    StreamID") for hours, so a call's voice never left this computer
+    (2026-12-09). Now a stream new at an index where another went away
+    within the last 32 s takes the old one's stream ID if it asks a
+    bridge for just what the old one did. Otherwise it takes the next
+    of the index's four stream IDs not given up in that time. If every
+    other one was given up lately, it waits, as a changed reservation
+    does, and takes the old one's once the bridge lets it go. Under
+    another stream ID it declares 2 s after the old one was withdrawn.
+    It keeps the index's destination address, and a bridge holds the
+    old stream ID with that address for a while after its Leave: the
+    PreSonus held one 1.2 s and failed a stream declared under the next
+    ID meanwhile with code 5 ("Destination address already in use") for
+    as long as it stayed declared (2026-12-10). The daemon keeps this
+    history only while it runs, so after a restart onto a file whose
+    outputs moved it declares them at once, as before.
   - **Releasing:** after the last app stream unlinks, and 30 s more, the
     daemon disconnects, so pauses, seeks and track changes don't cost an
     ACMP and MSRP round each. A device counts as in use while a PipeWire
