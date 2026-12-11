@@ -1,0 +1,691 @@
+//! The talkers' video streams plaa watches, on Linux and on a Mac: each
+//! stream's ID and address read from its talker's stream output, the
+//! stream reserved on the port (`avb_stream::reservation`), and its frames
+//! taken as they come (`avb_stream::cvf::receive`). One reservation serves
+//! them all, made as the first is watched and withdrawn as the last stops.
+//! On a Mac it is plaa's own participants' beside the system's, which
+//! keeps the port, and the pictures are timed by macOS's gPTP clock; there
+//! it also declares plaa's own entity's video and Call outputs during a
+//! call, says when a listener is ready for each, and listens to the stream
+//! its Call input takes.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::Arc;
+use std::sync::mpsc::{Sender, SyncSender};
+use std::time::Duration;
+
+use atdecc::aem::StreamInfoFlags;
+use atdecc::controller::Controller;
+use atdecc::descriptor::DescriptorType;
+use atdecc::{EntityId, Instant};
+use avb_mrp::msrp::TalkerDeclaration;
+#[cfg(target_os = "macos")]
+use avb_mrp::msrp::{Domain, ListenerState};
+use avb_mrp::sharing::Notice;
+use avb_net::MacAddress;
+use avb_stream::cvf::receive::Receiving;
+use avb_stream::reservation::{Heard, Reservation};
+
+use crate::runtime::Input;
+use crate::video::{Coded, Counts, WatchState};
+
+/// A stream's end: an entity, and its stream output's index.
+type End = (EntityId, u16);
+
+/// How often plaa looks for a program sharing the port's participant,
+/// running its own until one does.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// How long plaa waits for a program whose participant it shared, gone
+/// without saying, before it runs its own.
+const BACK: Duration = Duration::from_secs(3);
+
+/// How often a talker's stream output is asked for its stream's ID and
+/// address, while they are unknown.
+const ASK_EVERY: Duration = Duration::from_secs(2);
+
+/// How long after its last frame a stream still counts as coming.
+const FLOWING: Duration = Duration::from_secs(1);
+
+/// How often plaa's own participants declare everything again beside a
+/// Mac's, whose frames they may not all see.
+#[cfg(target_os = "macos")]
+const AGAIN: Duration = Duration::from_millis(200);
+
+struct Watched {
+    talker: End,
+    sink: SyncSender<Coded>,
+    counts: Arc<Counts>,
+    /// Its stream's ID, and its address where the talker says it.
+    stream: Option<(u64, Option<MacAddress>)>,
+    asked_at: Option<Duration>,
+    /// The reservation has been asked to listen to it.
+    listening: bool,
+    /// The talker's declaration, as the port registers it.
+    declared: Option<TalkerDeclaration>,
+    receiving: Option<Receiving>,
+    /// Why its frames cannot be taken.
+    blocked: Option<String>,
+    /// Its frames counted at the last turn, and when that count last
+    /// rose.
+    frames: u64,
+    frame_at: Option<Duration>,
+    /// Its frames come, whatever the port says of its reservation.
+    flowing: bool,
+}
+
+impl Watched {
+    /// Notes whether its frames still come.
+    fn follow(&mut self, since: Duration) {
+        let frames = self
+            .counts
+            .frames
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if frames != self.frames {
+            self.frames = frames;
+            self.frame_at = Some(since);
+        }
+        self.flowing = self.frame_at.is_some_and(|at| since < at + FLOWING);
+    }
+
+    fn state(&self, unavailable: bool) -> WatchState {
+        // Pictures that come show, however the reservation stands.
+        if self.flowing {
+            return WatchState::Receiving;
+        }
+        if let Some(why) = &self.blocked {
+            return WatchState::Blocked(why.clone());
+        }
+        if unavailable {
+            return WatchState::Blocked(
+                "the program sharing the port's reservations cannot listen for plaa now".into(),
+            );
+        }
+        match (&self.stream, &self.declared) {
+            (None, _) => WatchState::Finding,
+            (Some(_), Some(declared)) => match declared.failure {
+                Some(failure) => WatchState::Failed(failure.code),
+                None => WatchState::Receiving,
+            },
+            (Some(_), None) => WatchState::Reserving,
+        }
+    }
+
+    /// Where its frames come to: the talker's declaration's address, else
+    /// the one its stream output gives.
+    fn destination(&self) -> Option<MacAddress> {
+        self.declared
+            .as_ref()
+            .map(|declared| declared.destination)
+            .or(self.stream.and_then(|(_, destination)| destination))
+            .filter(|mac| mac.0 != [0; 6])
+    }
+}
+
+/// plaa's own talkers on a Mac: the declarations wanted and those the
+/// reservation holds, the listeners the port registered for each, and the
+/// SR classes' domains the bridge declares.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Talking {
+    wanted: Vec<TalkerDeclaration>,
+    declared: Vec<TalkerDeclaration>,
+    listeners: HashMap<u64, ListenerState>,
+    domains: Vec<Domain>,
+}
+
+/// A stream plaa's own entity on a Mac takes, as its Call input: plaa
+/// listens to it on the port, and something else takes its frames.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hearing {
+    stream_id: u64,
+    /// The reservation has been asked to listen to it.
+    listening: bool,
+}
+
+pub(crate) struct Watcher {
+    interface: String,
+    mac: MacAddress,
+    sender: Sender<Input>,
+    reservation: Option<Reservation>,
+    #[cfg(target_os = "linux")]
+    generation: u64,
+    look_at: Duration,
+    /// When a shared participant went without saying.
+    gone_at: Option<Duration>,
+    /// The program sharing its participant cannot listen for plaa now.
+    unavailable: bool,
+    watched: HashMap<u64, Watched>,
+    #[cfg(target_os = "macos")]
+    talking: Talking,
+    #[cfg(target_os = "macos")]
+    hearing: Option<Hearing>,
+}
+
+impl Watcher {
+    pub(crate) fn new(interface: &str, mac: MacAddress, sender: Sender<Input>) -> Self {
+        Self {
+            interface: interface.to_owned(),
+            mac,
+            sender,
+            reservation: None,
+            #[cfg(target_os = "linux")]
+            generation: 0,
+            look_at: Duration::ZERO,
+            gone_at: None,
+            unavailable: false,
+            watched: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            talking: Talking::default(),
+            #[cfg(target_os = "macos")]
+            hearing: None,
+        }
+    }
+
+    pub(crate) fn watch(
+        &mut self,
+        id: u64,
+        talker: End,
+        sink: SyncSender<Coded>,
+        counts: Arc<Counts>,
+    ) {
+        self.watched.insert(
+            id,
+            Watched {
+                talker,
+                sink,
+                counts,
+                stream: None,
+                asked_at: None,
+                listening: false,
+                declared: None,
+                receiving: None,
+                blocked: None,
+                frames: 0,
+                frame_at: None,
+                flowing: false,
+            },
+        );
+    }
+
+    pub(crate) fn unwatch(&mut self, since: Duration, id: u64) {
+        let Some(watched) = self.watched.remove(&id) else {
+            return;
+        };
+        let Some((stream_id, _)) = watched.stream else {
+            return;
+        };
+        // Another watching the same stream keeps it reserved.
+        if self.streams().contains(&stream_id) {
+            return;
+        }
+        if let Some(reservation) = &mut self.reservation
+            && watched.listening
+        {
+            reservation.unlisten(since, stream_id);
+        }
+    }
+
+    /// The streams watched, by ID.
+    fn streams(&self) -> HashSet<u64> {
+        self.watched
+            .values()
+            .filter_map(|watched| watched.stream.map(|(stream_id, _)| stream_id))
+            .collect()
+    }
+
+    /// The streams the reservation listens to: those watched, and on a
+    /// Mac the one plaa's own entity hears.
+    fn listened(&self) -> HashSet<u64> {
+        #[allow(unused_mut)]
+        let mut streams = self.streams();
+        #[cfg(target_os = "macos")]
+        streams.extend(self.hearing.map(|hearing| hearing.stream_id));
+        streams
+    }
+
+    /// How each talker's video watched stands.
+    pub(crate) fn states(&self) -> Vec<(End, WatchState)> {
+        let mut states: Vec<(End, WatchState)> = self
+            .watched
+            .values()
+            .map(|watched| (watched.talker, watched.state(self.unavailable)))
+            .collect();
+        states.sort_by_key(|(end, _)| *end);
+        states.dedup_by_key(|(end, _)| *end);
+        states
+    }
+
+    pub(crate) fn poll_timeout(&self) -> Option<Duration> {
+        self.reservation
+            .as_ref()
+            .and_then(Reservation::poll_timeout)
+    }
+
+    pub(crate) fn handle_msrp(&mut self, since: Duration, bytes: &[u8]) {
+        if let Some(reservation) = &mut self.reservation {
+            reservation.handle_msrp(since, bytes);
+        }
+    }
+
+    pub(crate) fn handle_mvrp(&mut self, since: Duration, bytes: &[u8]) {
+        if let Some(reservation) = &mut self.reservation {
+            reservation.handle_mvrp(since, bytes);
+        }
+    }
+
+    /// What the program sharing its participant said.
+    pub(crate) fn handle_shared(&mut self, since: Duration, notice: Notice) {
+        let streams = self.listened();
+        let heard = self
+            .reservation
+            .as_mut()
+            .and_then(|reservation| reservation.handle_notice(notice, &streams));
+        if let Some(heard) = heard {
+            self.heard(since, heard);
+        }
+    }
+
+    /// The connection `generation` to the program sharing its participant
+    /// closed: plaa listens again through another, or its own after a
+    /// moment.
+    pub(crate) fn shared_closed(&mut self, since: Duration, generation: u64) {
+        let ours = self.reservation.as_ref().and_then(Reservation::generation) == Some(generation);
+        if ours {
+            self.reservation = None;
+            self.gone_at = Some(since);
+            self.look_at = since;
+            self.lost_participant();
+        }
+    }
+
+    fn heard(&mut self, since: Duration, heard: Heard) {
+        match heard {
+            Heard::Talker(stream_id, declared) => {
+                for watched in self.watched.values_mut() {
+                    if watched.stream.map(|(id, _)| id) == Some(stream_id) {
+                        watched.declared = declared;
+                    }
+                }
+                if let Some(reservation) = &mut self.reservation {
+                    reservation.follow(since, stream_id, declared.as_ref());
+                }
+            }
+            Heard::Unavailable => {
+                self.unavailable = true;
+                for watched in self.watched.values_mut() {
+                    watched.listening = false;
+                    watched.declared = None;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(hearing) = &mut self.hearing {
+                    hearing.listening = false;
+                }
+            }
+            Heard::Available => self.unavailable = false,
+            Heard::Leaving => self.take_over(since),
+        }
+    }
+
+    /// The program sharing its participant stops, saying so, and leaves
+    /// plaa's listeners registered: plaa runs its own participants at
+    /// once, declares them again, and has the bridge declare again what
+    /// they have yet to hear.
+    fn take_over(&mut self, since: Duration) {
+        self.reservation = None;
+        self.lost_participant();
+        if let Ok(own) = self.own_participants(since) {
+            self.reservation = Some(own);
+        }
+        self.look_at = since + LOOK;
+    }
+
+    /// plaa's own participants on the port, VLAN 2 and the classes'
+    /// domains declared. On Linux a LeaveAll has the bridge declare again
+    /// what they have yet to hear. On a Mac they run beside the system's
+    /// own, which keeps the port: never with a LeaveAll, which would have
+    /// the bridge take the system's declarations off, and declaring
+    /// everything again every `AGAIN`.
+    fn own_participants(&self, since: Duration) -> io::Result<Reservation> {
+        #[cfg(target_os = "linux")]
+        let mut own = Reservation::own(&self.interface, self.mac, &self.sender)?;
+        #[cfg(target_os = "macos")]
+        let mut own =
+            Reservation::own_beside_host(&self.interface, self.mac, &self.sender, Some(AGAIN))?;
+        own.begin(since);
+        #[cfg(target_os = "linux")]
+        own.leave_all(since);
+        Ok(own)
+    }
+
+    /// Declares plaa's own talkers, withdrawing those no longer wanted.
+    /// The reservation stays while one is wanted, as while a stream is
+    /// watched.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn talk(&mut self, talkers: Vec<TalkerDeclaration>) {
+        self.talking.wanted = talkers;
+    }
+
+    /// The talker plaa declares for the stream `stream_id`, and whether a
+    /// listener behind the port is ready for it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn talker(&self, stream_id: u64) -> Option<(TalkerDeclaration, bool)> {
+        let declared = *self
+            .talking
+            .declared
+            .iter()
+            .find(|declared| declared.stream_id == stream_id)?;
+        let ready = self
+            .talking
+            .listeners
+            .get(&stream_id)
+            .is_some_and(|listener| listener.ready());
+        Some((declared, ready))
+    }
+
+    /// Listens on the port to the stream plaa's own entity takes, or to
+    /// none, for the bridge to send it here; its frames are taken
+    /// elsewhere. The reservation stays while one is heard.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hear(&mut self, since: Duration, stream_id: Option<u64>) {
+        if self.hearing.map(|hearing| hearing.stream_id) == stream_id {
+            return;
+        }
+        if let Some(old) = self.hearing.take()
+            && old.listening
+            && !self.streams().contains(&old.stream_id)
+            && let Some(reservation) = &mut self.reservation
+        {
+            reservation.unlisten(since, old.stream_id);
+        }
+        self.hearing = stream_id.map(|stream_id| Hearing {
+            stream_id,
+            listening: false,
+        });
+    }
+
+    /// Class B's domain as the bridge declares it, else its default.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn class_b(&self) -> Domain {
+        Domain::CLASS_B.registered(self.talking.domains.iter().copied())
+    }
+
+    /// Whether plaa wants its own talkers declared, or hears a stream of
+    /// its own entity's.
+    fn talks(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            !self.talking.wanted.is_empty() || self.hearing.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Declares the talkers wanted in the reservation, withdrawing those
+    /// no longer wanted, and reads their listeners and the domains.
+    #[cfg(target_os = "macos")]
+    fn declare(&mut self, since: Duration) {
+        let talking = &mut self.talking;
+        let Some(reservation) = &mut self.reservation else {
+            talking.declared.clear();
+            talking.listeners.clear();
+            return;
+        };
+        if talking.declared != talking.wanted {
+            for old in &talking.declared {
+                let kept = talking
+                    .wanted
+                    .iter()
+                    .any(|wanted| wanted.stream_id == old.stream_id);
+                if !kept {
+                    reservation.withdraw_talker(since, old.stream_id);
+                }
+            }
+            for wanted in &talking.wanted {
+                if !talking.declared.contains(wanted) {
+                    reservation.declare_talker(since, wanted);
+                }
+            }
+            talking.declared.clone_from(&talking.wanted);
+        }
+        talking.listeners = talking
+            .declared
+            .iter()
+            .filter_map(|declared| {
+                let listener = reservation.listener_of(declared.stream_id)?;
+                Some((declared.stream_id, listener))
+            })
+            .collect();
+        talking.domains = reservation.registered_domains();
+    }
+
+    /// The participant plaa listened through went: plaa asks again in the
+    /// next, and the talkers are as it says.
+    fn lost_participant(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.talking.declared.clear();
+            self.talking.listeners.clear();
+            if let Some(hearing) = &mut self.hearing {
+                hearing.listening = false;
+            }
+        }
+        self.unavailable = false;
+        for watched in self.watched.values_mut() {
+            watched.listening = false;
+            watched.declared = None;
+        }
+    }
+
+    /// Runs on the runtime's thread at each turn: finds the streams, keeps
+    /// a reservation while any is watched, listens to them, and takes
+    /// their frames. Whether how they stand changed.
+    pub(crate) fn turn(
+        &mut self,
+        now: Instant,
+        since: Duration,
+        controller: &mut Controller,
+    ) -> bool {
+        let before = self.states();
+        if self.watched.is_empty() && !self.talks() {
+            if let Some(mut reservation) = self.reservation.take() {
+                reservation.close(since);
+            }
+            self.gone_at = None;
+            self.lost_participant();
+            return before != self.states();
+        }
+        self.find(now, since, controller);
+        self.reserve(since);
+        if let Some(reservation) = &mut self.reservation {
+            reservation.handle_timeout(since);
+        }
+        let streams = self.listened();
+        let mut heard = Vec::new();
+        let listens = self
+            .reservation
+            .as_ref()
+            .and_then(Reservation::listens)
+            .unwrap_or(false);
+        if let Some(reservation) = &mut self.reservation {
+            if listens && !self.unavailable {
+                let mut asked = HashSet::new();
+                for watched in self.watched.values_mut() {
+                    if let (false, Some((stream_id, _))) = (watched.listening, watched.stream) {
+                        watched.listening = true;
+                        if asked.insert(stream_id)
+                            && let Some(answer) = reservation.listen(stream_id)
+                        {
+                            heard.push(answer);
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(hearing) = &mut self.hearing
+                    && !hearing.listening
+                {
+                    hearing.listening = true;
+                    if asked.insert(hearing.stream_id)
+                        && let Some(answer) = reservation.listen(hearing.stream_id)
+                    {
+                        heard.push(answer);
+                    }
+                }
+            }
+            heard.extend(reservation.poll_heard(&streams));
+        }
+        for heard in heard {
+            self.heard(since, heard);
+        }
+        self.receive();
+        for watched in self.watched.values_mut() {
+            watched.follow(since);
+        }
+        #[cfg(target_os = "macos")]
+        self.declare(since);
+        if let Some(reservation) = &mut self.reservation {
+            reservation.send();
+        }
+        before != self.states()
+    }
+
+    /// Reads each watched talker's stream output for its stream's ID and
+    /// address, asking again while they are unknown.
+    fn find(&mut self, now: Instant, since: Duration, controller: &mut Controller) {
+        for watched in self.watched.values_mut() {
+            let (entity, index) = watched.talker;
+            let info = controller
+                .model(entity)
+                .and_then(|model| model.stream_info(DescriptorType::STREAM_OUTPUT, index))
+                .copied();
+            // Some talkers give the ID without saying it is valid.
+            let found = info.and_then(|info| {
+                let destination = info
+                    .flags
+                    .contains(StreamInfoFlags::STREAM_DEST_MAC_VALID)
+                    .then_some(info.stream_dest_mac);
+                (info.stream_id.0 != 0).then_some((info.stream_id.0, destination))
+            });
+            match found {
+                Some(stream) => {
+                    if watched.stream.map(|(id, _)| id) != Some(stream.0) {
+                        // Another stream than it listened to.
+                        watched.listening = false;
+                        watched.declared = None;
+                        watched.receiving = None;
+                    }
+                    watched.stream = Some(stream);
+                }
+                None if watched
+                    .asked_at
+                    .is_none_or(|asked| since >= asked + ASK_EVERY) =>
+                {
+                    watched.asked_at = Some(since);
+                    controller.refresh_stream(now, entity, DescriptorType::STREAM_OUTPUT, index);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Shares the participant of a program serving the port's where one
+    /// does, on Linux, else runs plaa's own; and leaves its own for one
+    /// that starts. On a Mac no program shares the port's.
+    fn reserve(&mut self, since: Duration) {
+        let shared = self
+            .reservation
+            .as_ref()
+            .is_some_and(Reservation::is_shared);
+        if shared || since < self.look_at {
+            return;
+        }
+        self.look_at = since + LOOK;
+        #[cfg(target_os = "linux")]
+        {
+            let generation = self.generation + 1;
+            if let Some(shared) =
+                Reservation::share(&self.interface, &self.sender, generation, since)
+            {
+                self.generation = generation;
+                // plaa's own go without a word: the bridge holds what they
+                // declared until the shared one declares it.
+                self.reservation = Some(shared);
+                self.gone_at = None;
+                self.lost_participant();
+                return;
+            }
+        }
+        if self.reservation.is_some() || self.gone_at.is_some_and(|gone| since < gone + BACK) {
+            return;
+        }
+        match self.own_participants(since) {
+            Ok(own) => {
+                self.reservation = Some(own);
+                self.gone_at = None;
+                self.lost_participant();
+            }
+            Err(error) => {
+                for watched in self.watched.values_mut() {
+                    watched.blocked = Some(format!("cannot reserve the stream: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Takes each stream's frames once its address is known, from where
+    /// it comes now.
+    fn receive(&mut self) {
+        for watched in self.watched.values_mut() {
+            let (Some((stream_id, _)), Some(destination)) = (watched.stream, watched.destination())
+            else {
+                continue;
+            };
+            if watched
+                .receiving
+                .as_ref()
+                .is_some_and(|receiving| receiving.destination == destination)
+            {
+                continue;
+            }
+            watched.receiving = None;
+            #[cfg(target_os = "linux")]
+            let receiving = Receiving::start(
+                &self.interface,
+                stream_id,
+                destination,
+                watched.sink.clone(),
+                watched.counts.clone(),
+            );
+            #[cfg(target_os = "macos")]
+            let receiving = Receiving::start_with_clock(
+                &self.interface,
+                stream_id,
+                destination,
+                watched.sink.clone(),
+                watched.counts.clone(),
+                crate::video::media_clock(&self.interface),
+            );
+            match receiving {
+                Ok(receiving) => {
+                    watched.receiving = Some(receiving);
+                    watched.blocked = None;
+                }
+                Err(error) => {
+                    watched.blocked = Some(format!("cannot take the stream's frames: {error}"));
+                }
+            }
+        }
+    }
+
+    /// plaa goes: its own participants withdraw what they declared.
+    pub(crate) fn close(&mut self, since: Duration) {
+        self.watched.clear();
+        if let Some(mut reservation) = self.reservation.take() {
+            reservation.close(since);
+        }
+    }
+}

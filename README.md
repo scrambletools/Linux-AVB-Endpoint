@@ -19,6 +19,7 @@ computer, with a stereo output, "Playback", and a stereo input,
 | --- | --- |
 | [`avb-endpointd`](crates/avb-endpointd) | A library for Linux, macOS and Windows with what apps share with the daemon: its configuration, model, status and meters files, and its user unit. With the `daemon` feature, the daemon itself, for Linux |
 | [`avb-pipewire`](crates/avb-pipewire) | The PipeWire playback and recording devices the daemon gives its streams |
+| [`avb-media`](crates/avb-media) | Media on an AVB network for apps such as plaa and foon: a Milan controller, a talker sending what plays, video watched and sent, and the call streams' sound. On Linux it goes through the daemon's entity, on a Mac through an entity of the app's own |
 | [`avb-netraw`](crates/avb-netraw) | A small helper, the only program granted `CAP_NET_RAW`, that opens raw Ethernet sockets for the daemon and for apps' controllers |
 
 The protocol and stream crates they build on, `atdecc`, `avb-net`,

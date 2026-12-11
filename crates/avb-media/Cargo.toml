@@ -1,0 +1,43 @@
+[package]
+name = "avb-media"
+description = "Media on an AVB network for apps: a Milan controller, a talker sending what plays, on Linux from this computer's entity in avb-endpointd, on a Mac from the Mac's own, video watched and sent, and this computer's call streams"
+version = "0.7.1"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+atdecc = { workspace = true, features = ["std"] }
+avb-net = { workspace = true, features = ["std"] }
+avb-stream.workspace = true
+
+# What MSRP says of the video streams plaa watches, on Linux and on a Mac,
+# which avb-stream's reservation makes in MRP participants of its own or,
+# on Linux, the one avb-endpointd shares.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+avb-mrp = { workspace = true, features = ["std"] }
+
+# On Linux, avb-endpointd's files, which list plaa's entity for the daemon
+# and say how it stands, and the daemon's audio devices, found through the
+# sound server by their node names.
+[target.'cfg(target_os = "linux")'.dependencies]
+avb-endpointd.workspace = true
+cpal = { version = "0.18", features = ["pulseaudio"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Codes pictures for the video tests, as plaa-media decodes them; the same
+# features, so a workspace build makes it once.
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "device", "format", "filter", "software-resampling", "software-scaling"] }
+
+# The Mac's own AVB entity's Core Audio device, found by its UID.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+# The microphone a call sends, listened to for whether it is silent.
+cpal = "0.18"

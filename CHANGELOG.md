@@ -4,6 +4,14 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## Unreleased
+
+### Crates
+
+- avb-media 0.7.1 moves here from plaa, where it was plaa-avb: the Milan
+  controller, talker, video and call sound that plaa and foon build on.
+  It takes the avb crates and avb-endpointd from this workspace.
+
 ## [0.5.0] (2026-12-08)
 
 The daemon is 0.4.1's with two fixes to the network devices, and its

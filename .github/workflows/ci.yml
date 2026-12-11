@@ -24,12 +24,15 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       # cpal, for avb-stream's audio, builds against ALSA on Linux, and
-      # avb-pipewire against PipeWire, through bindgen.
-      - name: ALSA and PipeWire headers
+      # avb-pipewire against PipeWire, through bindgen; avb-media's video
+      # tests code their pictures with FFmpeg.
+      - name: ALSA, PipeWire and FFmpeg headers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libpipewire-0.3-dev libclang-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev libpipewire-0.3-dev libclang-dev \
+            pkg-config libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
