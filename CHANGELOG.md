@@ -48,6 +48,13 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   changed there since the daemon last read it: plaa's unmuting of a
   call's output, or its clearing of the call input's least delay. The
   daemon now writes only what controllers set.
+- A call could wake the app an entity's inputs name, such as plaa with
+  "Open when a stream is connected" on, twice: through the Call input
+  and through the video input the call binds. Call streams now wake
+  nothing, as a call wakes its app through `call.wake`. On an entity
+  that takes calls, a video input or output waits 2 s before it wakes its
+  app, and wakes nothing if the Call input is bound and listening by
+  then, whichever the call bound first.
 
 ## [0.5.0] (2026-12-08)
 

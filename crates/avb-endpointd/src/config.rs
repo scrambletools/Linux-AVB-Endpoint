@@ -904,14 +904,12 @@ impl EndpointConfig {
         }
     }
 
-    /// Sets the app each of its inputs and video outputs the file lists
-    /// wakes, `wake` as [`StreamConfig::wake`] takes it, or none: never
-    /// its pools'. Whether the file changed.
+    /// Sets its inputs' and video outputs' wake, not pools' or call streams'; whether it changed.
     pub fn set_wake(&mut self, wake: Option<&str>) -> bool {
         let mut changed = false;
         for stream in &mut self.streams {
             let wakes = stream.direction == Direction::In || stream.is_video_output();
-            if !wakes || stream.is_pool() || stream.is_camera_pool() {
+            if !wakes || stream.is_pool() || stream.is_camera_pool() || stream.call {
                 continue;
             }
             let wanted = wake.map(str::to_owned);
@@ -1825,13 +1823,12 @@ mod tests {
         assert!(text.contains("[[camera]]"), "{text}");
     }
 
-    /// An app's switch sets what its entity's inputs wake, never an
-    /// output's; setting the same again changes nothing, and writing the
-    /// file keeps it.
+    /// An app's switch sets what its entity's inputs wake, never an output's or a call stream's.
     #[test]
     fn inputs_wake_what_the_file_names() {
         let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
         entity.add_video_input();
+        entity.set_call(Some(("Desktop", "dbus:run.plaa")));
         assert!(entity.set_wake(Some("dbus:run.plaa")));
         assert!(!entity.set_wake(Some("dbus:run.plaa")), "already so");
         let wakes: Vec<(&str, Option<&str>)> = entity
@@ -1844,7 +1841,9 @@ mod tests {
             [
                 ("Playback", None),
                 ("Listen", Some("dbus:run.plaa")),
-                ("Video", Some("dbus:run.plaa"))
+                ("Video", Some("dbus:run.plaa")),
+                ("Call", None),
+                ("Call", None)
             ]
         );
         let text = toml::to_string(&entity).expect("writes");

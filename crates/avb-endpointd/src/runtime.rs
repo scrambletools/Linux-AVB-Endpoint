@@ -413,6 +413,15 @@ enum Waking {
     Output(Out),
 }
 
+impl Waking {
+    fn key(self) -> (usize, u16, bool) {
+        match self {
+            Self::Input(input) => (input.0, input.1, false),
+            Self::Output(out) => (out.0, out.1, true),
+        }
+    }
+}
+
 /// What runs for one of an endpoint's stream outputs.
 #[derive(Default)]
 struct OutputState {
@@ -617,6 +626,9 @@ struct Endpoint {
 /// The least time between two askings of the session bus whether an
 /// entity's call app is open.
 const CALL_APP_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a video input of an entity that takes calls waits before it wakes its app, for a call to bind Call too.
+const VIDEO_WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether the app taking an entity's calls has left the session bus
 /// while its call output is unmuted, as the bus's answers since say, so
@@ -1189,6 +1201,55 @@ impl Endpoint {
             .then_some(bus)
     }
 
+    /// Whether its call input is bound and listening, as in a call.
+    fn call_listening(&self) -> bool {
+        (0..self.in_streams.len()).any(|at| {
+            let Ok(index) = u16::try_from(at) else {
+                return false;
+            };
+            self.in_config(index).call
+                && self.entity.input_binding(index).is_some()
+                && self
+                    .inputs
+                    .get(at)
+                    .is_some_and(|input| input.listening_to.is_some())
+        })
+    }
+
+    /// Whether input `index` waits [`VIDEO_WAKE_WAIT`] before it wakes its app, for a call binding Call after it.
+    fn wake_waits(&self, index: u16) -> bool {
+        self.config.call.is_some() && self.in_config(index).video
+    }
+
+    /// Whether output `index` waits [`VIDEO_WAKE_WAIT`] before it wakes its app, for a call binding Call after it.
+    fn output_wake_waits(&self, index: u16) -> bool {
+        self.config.call.is_some() && self.out_config(index).video
+    }
+
+    /// Why output `index` wakes no app as its first listener gets ready, where it doesn't.
+    fn output_wake_skipped(&self, index: u16) -> Option<&'static str> {
+        let config = self.out_config(index);
+        if config.call {
+            Some("call streams wake nothing")
+        } else if config.video && self.call_listening() {
+            Some("a call is listening on Call")
+        } else {
+            None
+        }
+    }
+
+    /// Why input `index` wakes no app as it starts listening, where it doesn't.
+    fn wake_skipped(&self, index: u16) -> Option<&'static str> {
+        let config = self.in_config(index);
+        if config.call {
+            Some("call streams wake nothing")
+        } else if config.video && self.call_listening() {
+            Some("a call is listening on Call")
+        } else {
+            None
+        }
+    }
+
     /// At a look at `now`: where the app taking its calls has left the
     /// bus while the call output is unmuted, or the bus doesn't answer,
     /// why the output is to be muted.
@@ -1637,6 +1698,8 @@ pub struct Runtime {
     cameras: cameras::Cameras,
     /// The apps inputs wake as they start listening.
     waker: crate::wake::Waker,
+    /// Video streams that started listening or got a listener, each waking its app when due unless a call bound Call meanwhile.
+    video_wakes: Vec<(Waking, std::time::Instant)>,
     /// Which network devices are connected to the pool, the controller's
     /// connects still to answer, and the sequence of the AEM commands
     /// the daemon gives its own entity.
@@ -2019,6 +2082,7 @@ impl Runtime {
             network_devices: HashMap::new(),
             cameras: cameras::Cameras::new(pools.cameras),
             waker: crate::wake::Waker::default(),
+            video_wakes: Vec::new(),
             connections: Connections::new(u16::from(pools.talkers), u16::from(pools.listeners)),
             connecting: HashMap::new(),
             app_waiting: Vec::new(),
@@ -2102,6 +2166,7 @@ impl Runtime {
             self.turn();
             self.update_runs();
             self.write_meters();
+            self.wake_waiting_videos();
             let look = self.last_look.elapsed() >= Duration::from_secs(2);
             if look {
                 self.last_look = Clock::now();
@@ -5609,25 +5674,92 @@ impl Runtime {
     /// than once a cooldown, said in the journal, and said once where the
     /// setting names no app.
     fn wake_app(&mut self, stream: Waking) {
-        let (wake, name, key) = match stream {
-            Waking::Input(input) => (
-                self.endpoints[input.0].in_config(input.1).wake.clone(),
-                self.in_name(input),
-                (input.0, input.1, false),
-            ),
-            Waking::Output(out) => (
-                self.endpoints[out.0].out_config(out.1).wake.clone(),
-                self.out_name(out),
-                (out.0, out.1, true),
-            ),
-        };
-        let Some(text) = wake else {
+        let Some((name, text)) = self.wake_named(stream) else {
             return;
         };
+        if let Some(why) = self.stream_wake_skipped(stream) {
+            log(format!("{name}: not waking {text}, as {why}"));
+            return;
+        }
+        let waits = match stream {
+            Waking::Input(input) => self.endpoints[input.0].wake_waits(input.1),
+            Waking::Output(out) => self.endpoints[out.0].output_wake_waits(out.1),
+        };
+        if waits {
+            self.video_wakes
+                .retain(|(waiting, _)| waiting.key() != stream.key());
+            self.video_wakes
+                .push((stream, std::time::Instant::now() + VIDEO_WAKE_WAIT));
+            return;
+        }
+        self.wake_now(stream.key(), &name, &text);
+    }
+
+    /// A stream's name and the app its `wake` names, where it names one.
+    fn wake_named(&self, stream: Waking) -> Option<(String, String)> {
+        match stream {
+            Waking::Input(input) => {
+                let wake = self.endpoints[input.0].in_config(input.1).wake.clone()?;
+                Some((self.in_name(input), wake))
+            }
+            Waking::Output(out) => {
+                let wake = self.endpoints[out.0].out_config(out.1).wake.clone()?;
+                Some((self.out_name(out), wake))
+            }
+        }
+    }
+
+    /// Why a stream wakes no app, where it doesn't.
+    fn stream_wake_skipped(&self, stream: Waking) -> Option<&'static str> {
+        match stream {
+            Waking::Input(input) => self.endpoints[input.0].wake_skipped(input.1),
+            Waking::Output(out) => self.endpoints[out.0].output_wake_skipped(out.1),
+        }
+    }
+
+    /// Wakes each video stream's app whose wait is over, unless it stopped or a call bound Call meanwhile.
+    fn wake_waiting_videos(&mut self) {
+        let now = std::time::Instant::now();
+        let due: Vec<Waking> = self
+            .video_wakes
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(stream, _)| *stream)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        self.video_wakes.retain(|(_, at)| *at > now);
+        for stream in due {
+            let Some((name, text)) = self.wake_named(stream) else {
+                continue;
+            };
+            let going = match stream {
+                Waking::Input(input) => self.endpoints[input.0]
+                    .inputs
+                    .get(usize::from(input.1))
+                    .is_some_and(|state| state.listening_to.is_some()),
+                Waking::Output(out) => self.endpoints[out.0]
+                    .outputs
+                    .get(usize::from(out.1))
+                    .is_some_and(|state| state.app_ready > 0),
+            };
+            if !going {
+                log(format!("{name}: not waking {text}, as it stopped"));
+            } else if let Some(why) = self.stream_wake_skipped(stream) {
+                log(format!("{name}: not waking {text}, as {why}"));
+            } else {
+                self.wake_now(stream.key(), &name, &text);
+            }
+        }
+    }
+
+    /// Wakes the app `text` names for a stream, no more than once a cooldown.
+    fn wake_now(&mut self, key: (usize, u16, bool), name: &str, text: &str) {
         if !self.waker.due(key, std::time::Instant::now()) {
             return;
         }
-        match crate::wake::Wake::parse(&text) {
+        match crate::wake::Wake::parse(text) {
             Some(wake) => {
                 log(format!("{name}: waking {text}"));
                 self.waker.wake(wake, format!("{name}: {text}"));
@@ -8347,6 +8479,72 @@ mod tests {
             wake: "unit:plaa.service".into(),
         });
         assert_eq!(endpoint.call_watch(), None);
+    }
+
+    /// A call never wakes the app that shows video, but a stale Call binding doesn't stop it.
+    #[test]
+    fn a_call_wakes_no_video_app() {
+        let mut video = StreamConfig::video_input("Video");
+        video.wake = Some("dbus:run.plaa".into());
+        let mut call = StreamConfig::call_stream(Direction::In);
+        call.wake = Some("dbus:run.plaa".into());
+        let mut sent = StreamConfig::video_output("Video", &[avb_stream::cvf::h264_format()]);
+        sent.wake = Some("dbus:run.plaa".into());
+        let streams = vec![
+            stream(Direction::In, 2),
+            video,
+            StreamConfig::call_stream(Direction::Out),
+            call,
+            sent,
+        ];
+        let mut desk = endpoint(streams);
+        let skipped = |desk: &Endpoint| -> Vec<Option<&'static str>> {
+            (0..3).map(|index| desk.wake_skipped(index)).collect()
+        };
+        let sent_at = (0..desk.out_streams.len())
+            .map(|at| u16::try_from(at).unwrap())
+            .find(|index| desk.out_config(*index).video)
+            .expect("the video output");
+        // The video input comes after the call input.
+        let names: Vec<&str> = (0..3)
+            .map(|index| desk.in_config(index).name.as_str())
+            .collect();
+        assert_eq!(names, ["", "Call", "Video"]);
+        let calls = Some("call streams wake nothing");
+        assert_eq!(skipped(&desk), [None, calls, None]);
+        let waits =
+            |desk: &Endpoint| -> Vec<bool> { (0..3).map(|index| desk.wake_waits(index)).collect() };
+        assert_eq!(waits(&desk), [false, false, false], "takes no calls");
+        desk.config.call = Some(crate::config::CallConfig {
+            name: "Desktop".into(),
+            wake: "dbus:run.plaa".into(),
+        });
+        assert_eq!(
+            waits(&desk),
+            [false, false, true],
+            "video waits for a call to bind Call"
+        );
+        assert!(desk.output_wake_waits(sent_at), "so does the video output");
+        assert_eq!(desk.output_wake_skipped(sent_at), None);
+        desk.entity.restore_binding(
+            Instant::from_nanos(0),
+            1,
+            InputBinding {
+                talker: EntityId(0xa010_a3ff_70a8_1140),
+                talker_unique_id: 1,
+                controller: EntityId(0),
+                flags: AcmpFlags::empty(),
+            },
+        );
+        assert_eq!(skipped(&desk), [None, calls, None], "bound, not listening");
+        desk.inputs[1].listening_to = Some(atdecc::entity::ProbedStream {
+            stream_id: StreamId(0xa010_a3ff_70a8_1140),
+            destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb6]),
+            vlan_id: 0,
+        });
+        let in_a_call = Some("a call is listening on Call");
+        assert_eq!(skipped(&desk), [None, calls, in_a_call]);
+        assert_eq!(desk.output_wake_skipped(sent_at), in_a_call);
     }
 
     /// A call input's least delay changes its stream and the configuration

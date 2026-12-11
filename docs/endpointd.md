@@ -769,9 +769,17 @@ wake = "dbus:run.plaa"     # or "unit:<name>.service"
   service name wakes nothing, and the journal says so. A wake that fails,
   as where the app isn't installed or no session bus runs, is said once
   until one works again.
+- **During a call:** call streams wake nothing, as a call wakes its app
+  through the entity's `call.wake`. On an entity that takes calls, a
+  video input waits 2 s after it starts listening, and a video output 2 s
+  after its first listener gets ready, before it wakes its app. Either
+  wakes nothing if by then the entity's Call input is bound and
+  listening, as a call binds its video and Call in either order. A Call
+  binding left with no talker doesn't count. The journal says which wake
+  it skipped.
 - **Who sets it:** `EndpointConfig::set_wake` sets or clears it on every
-  input and video output an entity's entry lists, never its pools; an app sets single
-  inputs through `StreamConfig::wake`. The status's `features` lists
+  input and video output an entity's entry lists, never its pools or
+  call streams; an app sets single inputs through `StreamConfig::wake`. The status's `features` lists
   `wake` for a daemon that knows it: an older one reads the file without
   it, and drops it when it writes the file back.
 
