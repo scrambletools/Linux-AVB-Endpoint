@@ -20,6 +20,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use avb_stream::audio::{FrameBuffer, SharedBuffer};
 
+/// A microphone PipeWire has: a source node of a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Microphone {
+    /// Its `node.name`, as ALSA's `pipewire:NODE=` takes it.
+    pub node: String,
+    /// Its `node.description`, as PipeWire's mixers show it.
+    pub description: String,
+}
+
 /// A virtual device to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSpec {
@@ -185,6 +194,15 @@ impl VirtualAudio {
         self.inner.rate()
     }
 
+    /// The microphones PipeWire has now, by description.
+    pub fn microphones(&self) -> Vec<Microphone> {
+        let mut found = self.inner.microphones();
+        found.sort_by(|one, other| {
+            (&one.description, &one.node).cmp(&(&other.description, &other.node))
+        });
+        found
+    }
+
     /// Adds a virtual device.
     pub fn add(&self, spec: DeviceSpec) -> io::Result<VirtualDevice> {
         let channels = spec.channels.max(1);
@@ -234,11 +252,11 @@ impl VirtualAudio {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::io;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-    use std::sync::{Arc, PoisonError, mpsc};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread::JoinHandle;
 
     use avb_stream::audio::FrameBuffer;
@@ -246,7 +264,7 @@ mod imp {
     use pw::properties::properties;
     use pw::spa;
 
-    use super::{CameraShared, CameraSpec, DeviceSpec};
+    use super::{CameraShared, CameraSpec, DeviceSpec, Microphone};
 
     /// PipeWire's links, by ID: each one's output and input nodes.
     type Links = Rc<RefCell<HashMap<u32, (u32, u32)>>>;
@@ -294,7 +312,11 @@ mod imp {
         thread: Option<JoinHandle<()>>,
         next: AtomicU64,
         rate: u32,
+        microphones: Microphones,
     }
+
+    /// The microphones the registry lists, by global ID.
+    type Microphones = Arc<Mutex<BTreeMap<u32, Microphone>>>;
 
     /// Removes its device when dropped.
     pub struct Remover {
@@ -328,15 +350,18 @@ mod imp {
         pub fn start() -> io::Result<Self> {
             let (sender, receiver) = pw::channel::channel::<Command>();
             let (started, ready) = mpsc::channel::<io::Result<u32>>();
+            let microphones = Microphones::default();
+            let listed = microphones.clone();
             let thread = std::thread::Builder::new()
                 .name("pipewire".into())
-                .spawn(move || run(receiver, &started))?;
+                .spawn(move || run(receiver, &started, listed))?;
             match ready.recv() {
                 Ok(Ok(rate)) => Ok(Audio {
                     sender,
                     thread: Some(thread),
                     next: AtomicU64::new(1),
                     rate,
+                    microphones,
                 }),
                 Ok(Err(failure)) => {
                     let _ = thread.join();
@@ -348,6 +373,15 @@ mod imp {
 
         pub fn rate(&self) -> u32 {
             self.rate
+        }
+
+        pub fn microphones(&self) -> Vec<Microphone> {
+            self.microphones
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect()
         }
 
         pub fn add(
@@ -451,14 +485,19 @@ mod imp {
         Ok(rate.get().unwrap_or(RATE))
     }
 
-    fn run(receiver: pw::channel::Receiver<Command>, started: &mpsc::Sender<io::Result<u32>>) {
+    fn run(
+        receiver: pw::channel::Receiver<Command>,
+        started: &mpsc::Sender<io::Result<u32>>,
+        microphones: Microphones,
+    ) {
         pw::init();
         let made = (|| {
             let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
             let context = pw::context::ContextRc::new(&mainloop, None).map_err(error)?;
             let core = context.connect_rc(None).map_err(error)?;
-            let registry = core.get_registry_rc().map_err(error)?;
             let rate = graph_rate(&mainloop, &core)?;
+            // After the round trip, so the listener below hears every global.
+            let registry = core.get_registry_rc().map_err(error)?;
             Ok::<_, io::Error>((mainloop, context, core, registry, rate))
         })();
         let (mainloop, _context, core, registry, rate) = match made {
@@ -489,9 +528,31 @@ mod imp {
             let removed = links.clone();
             let after_add = update_all.clone();
             let after_remove = update_all;
+            let found = microphones.clone();
+            let lost = microphones;
             registry
                 .add_listener_local()
                 .global(move |global| {
+                    if global.type_ == pw::types::ObjectType::Node {
+                        let prop = |key: &str| global.props.and_then(|props| props.get(key));
+                        // A device's source, not an app's or one of ours.
+                        if prop(*pw::keys::MEDIA_CLASS) == Some("Audio/Source")
+                            && prop("device.id").is_some()
+                            && let Some(node) = prop(*pw::keys::NODE_NAME)
+                        {
+                            let description = prop(*pw::keys::NODE_DESCRIPTION)
+                                .or(prop(*pw::keys::NODE_NICK))
+                                .unwrap_or(node);
+                            found.lock().unwrap_or_else(PoisonError::into_inner).insert(
+                                global.id,
+                                Microphone {
+                                    node: node.to_owned(),
+                                    description: description.to_owned(),
+                                },
+                            );
+                        }
+                        return;
+                    }
                     if global.type_ != pw::types::ObjectType::Link {
                         return;
                     }
@@ -511,6 +572,9 @@ mod imp {
                     after_add();
                 })
                 .global_remove(move |id| {
+                    lost.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
                     let gone = removed.borrow_mut().remove(&id).is_some();
                     if gone {
                         after_remove();
@@ -1082,7 +1146,7 @@ mod imp {
 
     use avb_stream::audio::FrameBuffer;
 
-    use super::{CameraShared, CameraSpec, DeviceSpec};
+    use super::{CameraShared, CameraSpec, DeviceSpec, Microphone};
 
     pub struct Audio;
 
@@ -1104,6 +1168,10 @@ mod imp {
 
         pub fn rate(&self) -> u32 {
             48_000
+        }
+
+        pub fn microphones(&self) -> Vec<Microphone> {
+            Vec::new()
         }
 
         pub fn add(

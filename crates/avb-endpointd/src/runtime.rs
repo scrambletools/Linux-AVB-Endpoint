@@ -470,6 +470,8 @@ struct OutputState {
     self_view: Option<(String, avb_pipewire::VirtualCamera)>,
     /// Whether that camera was tried since it had a capture, so a failure is said once.
     self_view_tried: bool,
+    /// For the Mic output, whether its running talker reads the microphone, as it does only while on.
+    mic_open: bool,
 }
 
 /// A camera on this computer as last listed.
@@ -978,8 +980,9 @@ impl Endpoint {
             streams.extend((1..=usize::from(pools.cameras)).map(StreamConfig::camera_pool));
         }
         // Each direction's streams in the file's order, video after the
-        // rest, the pools included: a video input added to the default
-        // entity moves no stream that controllers may have bound by index.
+        // rest, the pools included, and the Mic output last: a video input
+        // or the Mic output added to the default entity moves no stream
+        // that controllers may have bound by index.
         let place_of = |direction| {
             let mut places = streams
                 .iter()
@@ -987,7 +990,7 @@ impl Endpoint {
                 .filter(|(_, stream)| stream.direction == direction)
                 .map(|(place, _)| place)
                 .collect::<Vec<usize>>();
-            places.sort_by_key(|&place| streams[place].video);
+            places.sort_by_key(|&place| (streams[place].mic_sharing, streams[place].video));
             places
         };
         let (out_streams, in_streams) = (place_of(Direction::Out), place_of(Direction::In));
@@ -1248,6 +1251,21 @@ impl Endpoint {
             .then(|| format!("dbus:{bus} lost its owner"))
     }
 
+    /// Whether its call input is bound and frames are arriving, as in a call still under way.
+    fn call_receiving(&self) -> bool {
+        (0..self.in_streams.len()).any(|at| {
+            let Ok(index) = u16::try_from(at) else {
+                return false;
+            };
+            self.in_config(index).call
+                && self.entity.input_binding(index).is_some()
+                && matches!(
+                    self.inputs.get(at).and_then(|input| input.listener.as_ref()),
+                    Some(Listening::Audio(listener)) if listener.stats().locked
+                )
+        })
+    }
+
     /// Whether its call input is bound and listening, as in a call.
     fn call_listening(&self) -> bool {
         (0..self.in_streams.len()).any(|at| {
@@ -1362,19 +1380,37 @@ impl Endpoint {
         }
     }
 
-    /// Gives its camera outputs the holders and lag `wanted` says, in place.
+    /// Gives its camera and Mic outputs the holders and lag `wanted` says, in place.
     fn set_camera_settings(&mut self, wanted: &[StreamConfig]) {
         for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
             let Some(held) = self.streams.get_mut(at) else {
                 continue;
             };
-            if !held.is_video_output() {
+            if !held.is_video_output() && !held.mic_sharing {
                 continue;
             }
+            for holder in &wanted.held_off_by {
+                if !held.held_off_by.contains(holder) {
+                    log(format!(
+                        "{} {}: held off by {holder}",
+                        self.config.name, held.name
+                    ));
+                }
+            }
+            for holder in &held.held_off_by {
+                if !wanted.held_off_by.contains(holder) {
+                    log(format!(
+                        "{} {}: no longer held off by {holder}",
+                        self.config.name, held.name
+                    ));
+                }
+            }
             held.unmuted_by.clone_from(&wanted.unmuted_by);
+            held.held_off_by.clone_from(&wanted.held_off_by);
             held.video_lag_ns = wanted.video_lag_ns;
             if let Some(kept) = self.config.streams.get_mut(at) {
                 kept.unmuted_by.clone_from(&wanted.unmuted_by);
+                kept.held_off_by.clone_from(&wanted.held_off_by);
                 kept.video_lag_ns = wanted.video_lag_ns;
             }
         }
@@ -1747,6 +1783,8 @@ pub struct Runtime {
     probing: Option<std::thread::JoinHandle<()>>,
     /// The apps holding cameras on, each with its bus check.
     holders: HashMap<String, HolderWatch>,
+    /// Apps gone from the bus whose hold off stays while a call is under way, said once each.
+    held_through_call: HashSet<String>,
     /// The watch on the file's folder, and whether it heard the file
     /// change since the daemon last read it.
     _watch: Option<Watch>,
@@ -2153,6 +2191,7 @@ impl Runtime {
             probes_tried: HashSet::new(),
             probing: None,
             holders: HashMap::new(),
+            held_through_call: HashSet::new(),
             _watch: config_watch,
             touched: false,
             held: HashMap::new(),
@@ -2257,6 +2296,7 @@ impl Runtime {
             self.write_meters();
             self.wake_waiting_videos();
             self.take_names_gone();
+            self.update_mic_talkers();
             let look = self.last_look.elapsed() >= Duration::from_secs(2);
             if look {
                 self.last_look = Clock::now();
@@ -2340,6 +2380,7 @@ impl Runtime {
                     muted: false,
                     least_delay: None,
                     unmuted_by: Vec::new(),
+                    held_off_by: Vec::new(),
                     video_lag_ns: None,
                     unknown: crate::config::Unknown::default(),
                     ..stream.clone()
@@ -3938,14 +3979,14 @@ impl Runtime {
         })
     }
 
-    /// Drops each app holding a camera on once two checks in a row find it gone from the session bus.
+    /// Drops each app holding a camera or the Mic output on or off once two checks in a row find it gone from the session bus.
     fn watch_camera_holders(&mut self) {
         let held: HashSet<String> = self
             .endpoints
             .iter()
             .flat_map(|endpoint| endpoint.streams.iter().take(endpoint.configured))
-            .filter(|stream| stream.capture_device().is_some())
-            .flat_map(|stream| stream.unmuted_by.iter().cloned())
+            .filter(|stream| stream.capture_device().is_some() || stream.mic_sharing)
+            .flat_map(|stream| stream.unmuted_by.iter().chain(&stream.held_off_by).cloned())
             .filter(|holder| {
                 matches!(
                     crate::wake::Wake::parse(holder),
@@ -4002,41 +4043,111 @@ impl Runtime {
         }
     }
 
-    /// Takes `holder` off every camera it held on, in place and in the file, a camera muting where none is left.
+    /// Takes `holder` off every camera and Mic output it held on, in
+    /// place and in the file, one muting where none is left; and off those
+    /// it held off, but not while the entity's call is under way, so they
+    /// stay off to the caller until it ends.
     fn holder_gone(&mut self, holder: &str, because: &str) {
         self.holders.remove(holder);
         let mut changed = false;
         for index in 0..self.endpoints.len() {
             let place = self.endpoints[index].place;
+            let in_call = self.endpoints[index].call_receiving();
+            let name = self.endpoints[index].config.name.clone();
             let Some(entry) = self.config.endpoints.get_mut(place) else {
                 continue;
             };
-            let holds = entry.streams.iter().any(|stream| {
-                stream.capture_device().is_some()
-                    && stream.unmuted_by.iter().any(|held| held == holder)
-            });
-            if !holds {
+            let holds = |pick: fn(&StreamConfig) -> bool, list: fn(&StreamConfig) -> &[String]| {
+                entry
+                    .streams
+                    .iter()
+                    .any(|stream| pick(stream) && list(stream).iter().any(|held| held == holder))
+            };
+            let camera = |stream: &StreamConfig| stream.capture_device().is_some();
+            let mic = |stream: &StreamConfig| stream.mic_sharing;
+            fn on(stream: &StreamConfig) -> &[String] {
+                &stream.unmuted_by
+            }
+            fn off(stream: &StreamConfig) -> &[String] {
+                &stream.held_off_by
+            }
+            let held = [
+                (holds(camera, on), "its camera on", false),
+                (holds(mic, on), "its microphone on", false),
+                (holds(camera, off), "its camera off", true),
+                (holds(mic, off), "its microphone off", true),
+            ];
+            if in_call
+                && held.iter().any(|(holds, _, off)| *holds && *off)
+                && self.held_through_call.insert(holder.to_owned())
+            {
+                log(format!(
+                    "{name}: {holder} is gone, its hold off kept until the call ends"
+                ));
+            }
+            let let_go: Vec<&str> = held
+                .iter()
+                .filter(|(holds, _, off)| *holds && !(*off && in_call))
+                .map(|(_, what, _)| *what)
+                .collect();
+            if let_go.is_empty() {
                 continue;
             }
-            entry.set_video_unmuted(Some(holder), false);
+            let lets_off = !in_call;
+            let edit = move |entry: &mut EndpointConfig| {
+                entry.set_video_unmuted(Some(holder), false);
+                entry.set_mic_unmuted(Some(holder), false);
+                if lets_off {
+                    entry.set_video_held_off(holder, false);
+                    entry.set_mic_held_off(holder, false);
+                }
+            };
+            edit(entry);
             let wanted = entry.stream_configs();
             let instance = entry.instance_at(place);
+            if lets_off {
+                self.held_through_call.remove(holder);
+            }
             let endpoint = &mut self.endpoints[index];
             log(format!(
-                "{}: {holder} no longer holds its camera on, as {because}",
-                endpoint.config.name
+                "{name}: {holder} no longer holds {}, as {because}",
+                let_go.join(" and ")
             ));
             endpoint.set_camera_settings(&wanted);
             endpoint.set_muted(&wanted, Some(&format!("as {holder} is gone")));
             self.write_back(|file| {
                 if let Some(entry) = file.entity_mut(instance) {
-                    entry.set_video_unmuted(Some(holder), false);
+                    edit(entry);
                 }
             });
             changed = true;
         }
         if changed {
             self.update_captures();
+        }
+    }
+
+    /// Starts each Mic output's talker again where it reads the
+    /// microphone while off or silence while on, so the microphone is
+    /// open only while it is heard.
+    fn update_mic_talkers(&mut self) {
+        let has_mic =
+            |endpoint: &Endpoint| endpoint.streams.iter().any(|stream| stream.mic_sharing);
+        if !self.endpoints.iter().any(has_mic) {
+            return;
+        }
+        for out in self.outs() {
+            let config = self.endpoints[out.0].out_config(out.1);
+            let open = !config.muted;
+            if !config.mic_sharing
+                || self.output(out).talker.is_none()
+                || self.output(out).mic_open == open
+            {
+                continue;
+            }
+            let said = if open { "opens" } else { "closes" };
+            log(format!("{}: {said} the microphone", self.out_name(out)));
+            self.start_talker(out);
         }
     }
 
@@ -4153,6 +4264,21 @@ impl Runtime {
     }
 
     /// The computer's cameras, for the status.
+    /// The microphones the Mic output can send: "default", then PipeWire's while the daemon runs PipeWire.
+    fn local_microphones(&self) -> Vec<crate::status::LocalMicrophone> {
+        let default = crate::status::LocalMicrophone {
+            device: "default".into(),
+            card: String::new(),
+        };
+        let found = self.audio.iter().flat_map(VirtualAudio::microphones);
+        std::iter::once(default)
+            .chain(found.map(|microphone| crate::status::LocalMicrophone {
+                device: format!("pipewire:NODE={}", microphone.node),
+                card: microphone.description,
+            }))
+            .collect()
+    }
+
     fn local_camera_statuses(&self) -> Vec<crate::status::LocalCamera> {
         self.local_cameras
             .iter()
@@ -4307,6 +4433,7 @@ impl Runtime {
                 .collect(),
             cameras: self.camera_statuses(),
             local_cameras: self.local_camera_statuses(),
+            local_microphones: self.local_microphones(),
         };
         let _ = crate::store::save(&path, &status);
     }
@@ -5703,10 +5830,13 @@ impl Runtime {
             return;
         }
         let ring = self.output(out).ring.clone();
+        let config = endpoint.out_config(out.1);
+        let mic_open = config.mic_sharing && !config.muted;
         let source = match (&self.output(out).device, &self.output(out).pool_source) {
             (Some(device), _) => Source::Shared(device.shared()),
             (None, Some(buffer)) => Source::Shared(buffer.clone()),
-            (None, None) if endpoint.out_config(out.1).clock => Source::Silence,
+            (None, None) if config.clock => Source::Silence,
+            (None, None) if config.mic_sharing && !mic_open => Source::Silence,
             (None, None) => match &ring {
                 Some(ring) => Source::Blocks(Blocks(ring.clone())),
                 None => endpoint.out_config(out.1).source(),
@@ -5798,6 +5928,7 @@ impl Runtime {
                 talker.set_muted(self.endpoints[out.0].out_config(out.1).muted);
                 let output = self.output_mut(out);
                 output.talker = Some(talker);
+                output.mic_open = mic_open;
                 output.audio_error = audio_error;
                 output.tones = tones;
             }
@@ -8231,8 +8362,10 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
                         .and(endpoint.outputs[at].capture_shared.error())
                 }),
                 unmuted_by: stream.unmuted_by.clone(),
+                held_off_by: stream.held_off_by.clone(),
                 video_lag_ns: stream.video_lag_ns,
                 call: stream.call,
+                mic_sharing: stream.mic_sharing,
                 muted: stream.muted && stream.direction == Direction::Out,
                 direction: stream.direction,
                 clock: stream.clock,
@@ -9460,6 +9593,46 @@ mod tests {
         assert_eq!(config.streams.last().unwrap().video_interval_frames(), 4);
         assert!(config.set_video_output(None));
         assert!(!config.streams.iter().any(StreamConfig::is_video_output));
+    }
+
+    /// The Mic output comes after every other output, so adding it moves none, and takes holds in place, muted while one is held.
+    #[test]
+    fn the_mic_output_comes_last_and_holds_in_place() {
+        let camera = "/dev/v4l/by-id/usb-none-video-index0";
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(config.set_video_capture(Some(camera)));
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let make = |config: &EndpointConfig| {
+            Endpoint::new(
+                config.clone(),
+                0x70,
+                mac,
+                "enp2s0",
+                ClockIdentity(1),
+                (0, 0),
+            )
+        };
+        let names = |device: &Endpoint| -> Vec<String> {
+            let outputs = &device.entity.model().outputs;
+            outputs.iter().map(|stream| stream.name.clone()).collect()
+        };
+        let before = names(&make(&config));
+        assert!(config.set_mic_sharing(Some("default")));
+        assert!(config.set_mic_unmuted(None, true));
+        let mut device = make(&config);
+        let after = names(&device);
+        assert_eq!(after[..before.len()], before[..], "no output moves");
+        assert_eq!(after.last().map(String::as_str), Some("Mic"));
+        let index = u16::try_from(after.len() - 1).unwrap();
+        assert!(device.out_config(index).mic_sharing && !device.out_config(index).muted);
+        assert!(config.set_mic_held_off("dbus:run.foon", true));
+        let wanted = config.stream_configs();
+        device.set_camera_settings(&wanted);
+        device.set_muted(&wanted, None);
+        let held = device.out_config(index);
+        assert_eq!(held.held_off_by, ["dbus:run.foon"]);
+        assert!(held.muted);
+        assert!(!device.call_receiving(), "no call");
     }
 
     /// A video output sending a camera offers 1280x720 MJPEG in 4:2:0 where the camera isn't there to say more, is off until a listener is ready, and takes holders and lag in place.

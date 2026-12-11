@@ -31,6 +31,14 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   call app can show its own picture. It shows the MJPEG pictures the
   output sends while it sends them, and opening it opens no camera. The
   status gives its node as the capture's `self_view`.
+- An app can hold a camera off: `held_off_by` mutes it whatever has it
+  on, as a call app does while its camera is off in a call. A hold off
+  outlasts its app only while the call goes on. Turning "always" off
+  leaves each app's hold, and another camera keeps who has it on or off.
+- Sharing a microphone: the Mic output sends a microphone, "default" or
+  one PipeWire has, while an app turns it on, and can be held off as a
+  camera can. It reads the microphone only while it's on and someone
+  listens. The status lists the microphones as `[[local_microphone]]`.
 
 ### Changes
 

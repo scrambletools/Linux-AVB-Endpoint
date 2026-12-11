@@ -758,23 +758,39 @@ video = true
 capture = "/dev/v4l/by-id/usb-Anker_PowerConf_C200_Anker_PowerConf_C200_ACNV9P1D43346732-video-index0"
 muted = true                      # until an app turns it on
 unmuted_by = ["dbus:run.foon"]    # the apps holding it on, or "always"
+held_off_by = ["dbus:run.foon"]   # the apps holding it off, whatever has it on
 video_lag_ns = 12000000           # pictures due this much later; none when left out
 ```
 
 - **Setting it:** `EndpointConfig::set_video_capture(Some(device))`
   names the camera by its /dev/v4l/by-id path. It adds the video output
   where there's none and starts it muted. Naming the same camera again
-  changes nothing, and `None` takes the camera away.
+  changes nothing. Naming another keeps who has it on or off and the
+  format chosen, where the new camera offers it (plaa, 2026-12-11), and
+  `None` takes the camera away.
 - **Turning it on:** `set_video_unmuted(Some("dbus:<name>"), true)` adds
   an app to `unmuted_by`, and `false` takes it off. The camera stays on
   while any app holds it and mutes when none is left.
   `set_video_unmuted(None, true)` keeps it on with no app ("always"),
-  and `(None, false)` turns it off for every app. A file saying
+  and `(None, false)` takes "always" away, leaving each app's, so
+  turning sharing off cuts no call (plaa, 2026-12-11). A file saying
   `muted = false` with no list stays on too.
+- **Holding it off:** `set_video_held_off("dbus:<name>", true)` adds an
+  app to `held_off_by`, and the camera is muted while any is listed,
+  whatever `unmuted_by` says, "always" included; `false` lets go. A call
+  app holds it off while its camera is off in a call, so sharing it
+  stops too (the user, 2026-12-11, "yes, go with option 1"). "always"
+  holds nothing off. The journal says "<entity> Video: held off by
+  dbus:<name>" and "no longer held off by dbus:<name>".
 - **Apps that go:** the daemon watches the session bus for each app
-  holding a camera on. It drops an app as soon as its bus name loses its
-  owner, or after two checks 2 s apart find no owner, taking it off
-  `unmuted_by` in place and in the file.
+  holding a camera on or off. It drops an app as soon as its bus name
+  loses its owner, or after two checks 2 s apart find no owner, taking
+  it off `unmuted_by` and `held_off_by` in place and in the file. A hold
+  off stays while the entity's call is under way, its Call input bound
+  and frames arriving, so a call app that dies with its camera off shows
+  the caller nothing; it goes once the call ends, the journal saying
+  "<entity>: dbus:<name> is gone, its hold off kept until the call
+  ends".
 - **Formats:** 1280x720 MJPEG in 4:2:0 (RFC 2435's type 1) first, which
   every call endpoint takes, then H.264 where the camera has it, at its
   largest size up to 1920x1080. `formats` limits these to the ones it
@@ -803,18 +819,20 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   1>`, so a call app can show its own picture (the user, 2026-12-11,
   for foon). It shows each MJPEG picture the output sends, put back
   together as a listener would, while an app shows it. Opening it opens
-  no camera: it shows nothing while the output is off or sends H.264.
+  no camera: it shows nothing while the output is off or sends H.264,
+  as when a controller moves it to H.264 for a call.
 - **The status:** the stream has `capture` (`device`, `state` "off",
   "idle" or "sending", `mode`, `encoded`, `pictures`, `dropped`,
   `self_view`),
-  `capture_error` where the camera can't be sent, `unmuted_by` and
-  `video_lag_ns`. `[[local_camera]]` lists the computer's cameras:
+  `capture_error` where the camera can't be sent, `unmuted_by`,
+  `held_off_by` and `video_lag_ns`. `[[local_camera]]` lists the computer's cameras:
   `device`, `card`, the `formats` an output sending it offers, `modes`,
   `encoded_only` and `in_use`, and once known its H.264's
   `h264_profile` (such as "Constrained Baseline 4.0"),
   `h264_profile_idc`, `h264_constraints`, `h264_level_idc` and
   `h264_call_ready` (Constrained Baseline at level 4.0 or lower, as calls
-  need). `features` lists `video-capture` and `video-self-view`.
+  need). `features` lists `video-capture`, `video-self-view` and
+  `held-off`.
 - **H.264 profiles:** only a camera's SPS says its profile and level, so
   the first time an output names a camera in `capture`, the daemon
   streams the camera's H.264 for up to 2 s (the user, 2026-12-11, "Yes,
@@ -831,6 +849,47 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   `capture` of the camera plaa.toml's `camera` names, or else of the only
   camera here, muted with no app holding it (the user, 2026-12-11,
   "Start muted").
+
+### Sharing a microphone
+
+The Mic output sends a microphone to whoever binds to it while an app
+turns it on, as plaa's Mic Sharing does (the user, 2026-12-11). Off by
+default: an entity has none until an app adds it.
+
+```toml
+[[endpoint.stream]]
+direction = "out"
+name = "Mic"
+channels = 2
+audio = "default"                 # or "pipewire:NODE=<node name>"
+mic_sharing = true
+muted = true                      # until an app turns it on
+unmuted_by = ["always"]           # the apps holding it on, or "always"
+held_off_by = ["dbus:run.foon"]   # the apps holding it off
+```
+
+- **Adding it:** `EndpointConfig::set_mic_sharing(Some(device))` adds it
+  off, named "Mic", with two channels at 48 kHz in class A first; its
+  formats include class B's, which a controller picks for an app on a
+  Mac, whose own AVB keeps class A to itself. A mono microphone fills
+  both channels. Another device keeps who has it on or off, and `None`
+  takes it away. It comes after every other output, so adding it moves
+  none that a controller bound by index.
+- **On and off:** `set_mic_unmuted` and `set_mic_held_off` take the
+  same arguments as the camera's and work the same way, apps that go
+  included: a hold off stays while the entity's call is under way.
+- **The microphone:** it opens only while a listener is ready and the
+  output is on, and closes as it mutes, the stream going on bound and
+  reserved with silence, so the microphone is open only while someone
+  hears it. A call output, by contrast, reads its microphone while muted.
+  The journal says "<entity> Mic: opens the microphone" and "closes the
+  microphone".
+- **The status:** the stream says `mic_sharing`, `muted`, `unmuted_by`
+  and `held_off_by`. `[[local_microphone]]` lists what `device` can be:
+  "default" first, then, while the daemon runs PipeWire, each device's
+  microphone PipeWire has, as `pipewire:NODE=<node name>` with its
+  description as `card`. Through PipeWire, it never takes the hardware
+  from other apps. `features` lists `mic-sharing`.
 
 ## Waking an app
 

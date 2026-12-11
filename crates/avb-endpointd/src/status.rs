@@ -67,6 +67,25 @@ pub struct DaemonStatus {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub local_cameras: Vec<LocalCamera>,
+    /// The microphones the Mic output can send, "default" first, then
+    /// those PipeWire has while the daemon runs PipeWire.
+    #[serde(
+        rename = "local_microphone",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub local_microphones: Vec<LocalMicrophone>,
+}
+
+/// A microphone on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LocalMicrophone {
+    /// What [`EndpointConfig::set_mic_sharing`](crate::config::EndpointConfig::set_mic_sharing) takes: "default", or ALSA's `pipewire:NODE=<node name>`.
+    pub device: String,
+    /// The name PipeWire shows; empty for "default".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub card: String,
 }
 
 /// A V4L2 camera on this computer.
@@ -416,8 +435,10 @@ pub struct EndpointStatus {
 /// output (`video-output`), `dump` with `dump_limit_mb` and `dump_raw`
 /// on a video input, `call` on an entity, and `capture` with `unmuted_by` and
 /// `video_lag_ns` on a video output and `[[local_camera]]` (`video-capture`),
-/// and the capture's `self_view` camera (`video-self-view`).
-pub const FEATURES: [&str; 8] = [
+/// the capture's `self_view` camera (`video-self-view`), the Mic output
+/// with `[[local_microphone]]` (`mic-sharing`), and `held_off_by` on a
+/// camera's video output or the Mic output (`held-off`).
+pub const FEATURES: [&str; 10] = [
     "video",
     "cameras",
     "wake",
@@ -426,6 +447,8 @@ pub const FEATURES: [&str; 8] = [
     "call",
     "video-capture",
     "video-self-view",
+    "mic-sharing",
+    "held-off",
 ];
 
 /// One of a device's streams.
@@ -470,6 +493,9 @@ pub struct StreamStatus {
     /// One of the computer's call streams (`call` in the file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub call: bool,
+    /// The Mic output (`mic_sharing` in the file).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_sharing: bool,
     /// An output sending silence (`muted` in the file).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
@@ -496,9 +522,12 @@ pub struct StreamStatus {
     /// For a video output sending a camera, why the camera can't be sent, where it can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_error: Option<String>,
-    /// For a video output sending a camera, the apps that turned it on, or "always".
+    /// For a video output sending a camera, or the Mic output, the apps that turned it on, or "always".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmuted_by: Vec<String>,
+    /// For a video output sending a camera, or the Mic output, the apps holding it off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_off_by: Vec<String>,
     /// For a video output sending a camera, how much later its pictures are due, in ns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_lag_ns: Option<u64>,
@@ -519,6 +548,7 @@ impl Default for StreamStatus {
             talker: None,
             dump: None,
             call: false,
+            mic_sharing: false,
             muted: false,
             playout_ns: None,
             capture_lag_ns: None,
@@ -526,6 +556,7 @@ impl Default for StreamStatus {
             capture: None,
             capture_error: None,
             unmuted_by: Vec::new(),
+            held_off_by: Vec::new(),
             video_lag_ns: None,
         }
     }
@@ -752,17 +783,30 @@ mod tests {
                 model: Some("avb-endpointd".into()),
                 generic_model: true,
                 state: "waiting".into(),
-                streams: vec![StreamStatus {
-                    direction: Direction::Out,
-                    clock: false,
-                    video: false,
-                    name: "Out 1".into(),
-                    channels: 8,
-                    audio: "virtual".into(),
-                    state: "waiting".into(),
-                    blocked: Some(Blocked::NoDevice),
-                    ..StreamStatus::default()
-                }],
+                streams: vec![
+                    StreamStatus {
+                        direction: Direction::Out,
+                        clock: false,
+                        video: false,
+                        name: "Out 1".into(),
+                        channels: 8,
+                        audio: "virtual".into(),
+                        state: "waiting".into(),
+                        blocked: Some(Blocked::NoDevice),
+                        ..StreamStatus::default()
+                    },
+                    StreamStatus {
+                        name: "Mic".into(),
+                        channels: 2,
+                        audio: "default".into(),
+                        state: "waiting".into(),
+                        mic_sharing: true,
+                        muted: true,
+                        unmuted_by: vec!["always".into()],
+                        held_off_by: vec!["dbus:run.foon".into()],
+                        ..StreamStatus::default()
+                    },
+                ],
             }],
             devices: vec![DeviceStatus {
                 entity_id: "0x001b92fffe0123ab".into(),
@@ -800,6 +844,17 @@ mod tests {
                 h264_call_ready: Some(true),
                 ..LocalCamera::default()
             }],
+            local_microphones: vec![
+                LocalMicrophone {
+                    device: "default".into(),
+                    card: String::new(),
+                },
+                LocalMicrophone {
+                    device: "pipewire:NODE=alsa_input.usb-Anker_PowerConf_C200-02.analog-stereo"
+                        .into(),
+                    card: "Anker PowerConf C200 Analog Stereo".into(),
+                },
+            ],
         };
         let text = toml::to_string(&status).unwrap();
         let read: DaemonStatus = toml::from_str(&text).unwrap();

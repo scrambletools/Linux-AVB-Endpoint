@@ -358,6 +358,11 @@ pub struct StreamConfig {
     /// whatever its name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub call: bool,
+    /// The Mic output, sending a microphone while an app turns it on,
+    /// which [`EndpointConfig::set_mic_sharing`] adds and takes away, so
+    /// it is found whatever its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_sharing: bool,
     /// For an output, silence in its stream while on, the stream going on
     /// bound and reserved as it was; a change takes effect in place. Off
     /// when left out.
@@ -373,9 +378,12 @@ pub struct StreamConfig {
     /// For a video output, the V4L2 camera the daemon sends; its app sends where none is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<String>,
-    /// For a video output sending a camera, the apps that turned it on, or "always".
+    /// For a video output sending a camera, or the Mic output, the apps that turned it on, or "always".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmuted_by: Vec<String>,
+    /// For a video output sending a camera, or the Mic output, the apps holding it off, which mutes it whatever `unmuted_by` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_off_by: Vec<String>,
     /// For a video output sending a camera, how much later its pictures are due, in ns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_lag_ns: Option<u64>,
@@ -422,12 +430,62 @@ impl StreamConfig {
             dump_raw: false,
             dump_limit_mb: None,
             call: false,
+            mic_sharing: false,
             muted: false,
             least_delay: None,
             capture: None,
             unmuted_by: Vec::new(),
+            held_off_by: Vec::new(),
             video_lag_ns: None,
         }
+    }
+
+    /// The Mic output, "Mic", sending `device`'s microphone in two
+    /// channels at 48 kHz, class A first, held as a call's is: off until
+    /// an app turns it on.
+    pub fn mic_stream(device: &str) -> Self {
+        StreamConfig {
+            name: "Mic".into(),
+            channels: 2,
+            audio: Some(device.into()),
+            mic_sharing: true,
+            muted: true,
+            ..StreamConfig::new(Direction::Out)
+        }
+    }
+
+    /// Turns a camera's or the Mic output on or off for app `by`, or for
+    /// "always": off takes that one alone away. Whether it changed.
+    fn turn_on(&mut self, by: &str, unmuted: bool) -> bool {
+        let before = (self.muted, self.unmuted_by.clone());
+        if unmuted && !self.unmuted_by.iter().any(|held| held == by) {
+            self.unmuted_by.push(by.into());
+        } else if !unmuted {
+            self.unmuted_by.retain(|held| held != by);
+        }
+        self.muted = self.unmuted_by.is_empty() || !self.held_off_by.is_empty();
+        (self.muted, &self.unmuted_by) != (before.0, &before.1)
+    }
+
+    /// Holds a camera's or the Mic output off for app `by`, or lets go.
+    /// Whether it changed.
+    fn hold_off(&mut self, by: &str, held: bool) -> bool {
+        let before = (
+            self.muted,
+            self.unmuted_by.clone(),
+            self.held_off_by.clone(),
+        );
+        // An output a file has on with no app listed stays on once let go.
+        if held && !self.muted && self.unmuted_by.is_empty() {
+            self.unmuted_by.push(ALWAYS.into());
+        }
+        if held && !self.held_off_by.iter().any(|holder| holder == by) {
+            self.held_off_by.push(by.into());
+        } else if !held {
+            self.held_off_by.retain(|holder| holder != by);
+        }
+        self.muted = self.unmuted_by.is_empty() || !self.held_off_by.is_empty();
+        (self.muted, &self.unmuted_by, &self.held_off_by) != (before.0, &before.1, &before.2)
     }
 
     /// A call stream of `direction`, "Call": two channels at 48 kHz, class
@@ -656,7 +714,7 @@ impl StreamConfig {
             Source::Device {
                 name,
                 first_channel,
-            } if self.call => Source::Voice {
+            } if self.call || self.mic_sharing => Source::Voice {
                 name,
                 first_channel,
             },
@@ -1034,7 +1092,7 @@ impl EndpointConfig {
         changed
     }
 
-    /// Has its video output send `device`'s camera, muted, adding the output; whether it changed.
+    /// Has its video output send `device`'s camera, adding the output muted, or another camera keeping who has it on or off; whether it changed.
     pub fn set_video_capture(&mut self, device: Option<&str>) -> bool {
         let Some(device) = device else {
             let Some(stream) = self
@@ -1046,6 +1104,7 @@ impl EndpointConfig {
             };
             stream.capture = None;
             stream.unmuted_by.clear();
+            stream.held_off_by.clear();
             stream.muted = false;
             stream.video_lag_ns = None;
             return true;
@@ -1063,35 +1122,82 @@ impl EndpointConfig {
         if stream.capture.as_deref() == Some(device) {
             return false;
         }
+        if stream.capture.is_none() {
+            stream.formats.clear();
+            stream.format = None;
+            stream.muted = true;
+            stream.unmuted_by.clear();
+            stream.held_off_by.clear();
+        }
         stream.capture = Some(device.into());
-        stream.formats.clear();
-        stream.format = None;
-        stream.muted = true;
-        stream.unmuted_by.clear();
         true
     }
 
-    /// Turns its camera on or off for app `by` ("dbus:<name>"), or always with `None`.
+    /// Turns its camera on or off for app `by` ("dbus:<name>"), or always
+    /// with `None`; off for `None` takes "always" away, leaving each app's.
     pub fn set_video_unmuted(&mut self, by: Option<&str>, unmuted: bool) -> bool {
-        let Some(stream) = self
-            .streams
+        self.streams
             .iter_mut()
             .find(|stream| stream.is_video_output())
-        else {
-            return false;
+            .is_some_and(|stream| stream.turn_on(by.unwrap_or(ALWAYS), unmuted))
+    }
+
+    /// Holds its camera off for app `by` ("dbus:<name>"), whatever turned
+    /// it on, or lets go; whether it changed. "always" holds nothing off.
+    pub fn set_video_held_off(&mut self, by: &str, held: bool) -> bool {
+        by != ALWAYS
+            && self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.is_video_output())
+                .is_some_and(|stream| stream.hold_off(by, held))
+    }
+
+    /// Has its Mic output send `device`'s microphone, "default" or an
+    /// ALSA device's name, adding it off where it has none; or, with
+    /// `None`, takes it away. A new device keeps who has it on or off.
+    /// Adding or taking it away changes the entity's model, its other
+    /// streams keeping their places. Whether the file changed.
+    pub fn set_mic_sharing(&mut self, device: Option<&str>) -> bool {
+        let Some(device) = device else {
+            let before = self.streams.len();
+            self.streams.retain(|stream| !stream.mic_sharing);
+            return self.streams.len() != before;
         };
-        let before = (stream.muted, stream.unmuted_by.clone());
-        let by = by.unwrap_or(ALWAYS);
-        match (by, unmuted) {
-            (ALWAYS, false) => stream.unmuted_by.clear(),
-            (_, true) if !stream.unmuted_by.iter().any(|held| held == by) => {
-                stream.unmuted_by.push(by.into());
+        if let Some(stream) = self.streams.iter_mut().find(|stream| stream.mic_sharing) {
+            if stream.audio.as_deref() == Some(device) {
+                return false;
             }
-            (_, true) => {}
-            (_, false) => stream.unmuted_by.retain(|held| held != by),
+            stream.audio = Some(device.into());
+            return true;
         }
-        stream.muted = stream.unmuted_by.is_empty();
-        (stream.muted, &stream.unmuted_by) != (before.0, &before.1)
+        if self.streams.is_empty() {
+            self.streams = self.stream_configs();
+        }
+        self.streams.push(StreamConfig::mic_stream(device));
+        true
+    }
+
+    /// Turns its Mic output on or off for app `by` ("dbus:<name>"), or
+    /// always with `None`; off for `None` takes "always" away, leaving
+    /// each app's. Whether it changed.
+    pub fn set_mic_unmuted(&mut self, by: Option<&str>, unmuted: bool) -> bool {
+        self.streams
+            .iter_mut()
+            .find(|stream| stream.mic_sharing)
+            .is_some_and(|stream| stream.turn_on(by.unwrap_or(ALWAYS), unmuted))
+    }
+
+    /// Holds its Mic output off for app `by` ("dbus:<name>"), whatever
+    /// turned it on, or lets go; whether it changed. "always" holds
+    /// nothing off.
+    pub fn set_mic_held_off(&mut self, by: &str, held: bool) -> bool {
+        by != ALWAYS
+            && self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.mic_sharing)
+                .is_some_and(|stream| stream.hold_off(by, held))
     }
 
     /// Has its camera's pictures due `lag` later than captured and carried, in place.
@@ -1860,6 +1966,106 @@ mod tests {
         let mut bare = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
         assert!(bare.set_video_capture(Some(camera)), "adds a video output");
         assert_eq!(video(&bare).name, "Video");
+    }
+
+    /// An app holding a camera off mutes it whatever has it on; turning
+    /// "always" off leaves each app's hold, and another camera keeps both,
+    /// as a file's on with no app listed stays on once let go.
+    #[test]
+    fn a_camera_held_off_stays_off_until_let_go() {
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        let camera = "/dev/v4l/by-id/usb-Anker_PowerConf_C200-video-index0";
+        assert!(entity.set_video_capture(Some(camera)));
+        let video = |entity: &EndpointConfig| -> StreamConfig {
+            entity
+                .streams
+                .iter()
+                .find(|stream| stream.is_video_output())
+                .cloned()
+                .expect("a video output")
+        };
+        assert!(entity.set_video_unmuted(None, true));
+        assert!(entity.set_video_unmuted(Some("dbus:run.foon"), true));
+        assert!(
+            !entity.set_video_held_off(ALWAYS, true),
+            "always holds nothing off"
+        );
+        assert!(entity.set_video_held_off("dbus:run.foon", true));
+        assert!(!entity.set_video_held_off("dbus:run.foon", true));
+        assert!(video(&entity).muted, "held off");
+        assert!(entity.set_video_unmuted(None, false));
+        assert_eq!(
+            video(&entity).unmuted_by,
+            ["dbus:run.foon"],
+            "always alone goes"
+        );
+        assert!(entity.set_video_capture(Some("/dev/v4l/by-id/usb-Other-video-index0")));
+        let moved = video(&entity);
+        assert_eq!(moved.unmuted_by, ["dbus:run.foon"]);
+        assert_eq!(moved.held_off_by, ["dbus:run.foon"]);
+        assert!(moved.muted);
+        let text = toml::to_string(&entity).expect("writes");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        assert!(entity.set_video_held_off("dbus:run.foon", false));
+        assert!(!video(&entity).muted, "on again for foon");
+        let mut legacy = entry(
+            "[[endpoint]]\nname = \"Desk\"\n[[endpoint.stream]]\ndirection = \"out\"\n\
+             video = true\nchannels = 0\ncapture = \"/dev/video0\"\n",
+        );
+        assert!(legacy.set_video_held_off("dbus:run.foon", true));
+        assert!(video(&legacy).muted);
+        assert!(legacy.set_video_held_off("dbus:run.foon", false));
+        assert!(!video(&legacy).muted, "on as the file had it");
+        assert!(entity.set_video_capture(None));
+        assert!(video(&entity).held_off_by.is_empty());
+    }
+
+    /// The Mic output is added off, turned on and held off as a camera
+    /// is, sends its microphone as a voice, keeps both on another
+    /// microphone, and goes.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn the_mic_output_is_off_until_an_app_turns_it_on() {
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        let before = entity.stream_configs().len();
+        assert!(!entity.set_mic_unmuted(None, true), "no Mic output yet");
+        assert!(entity.set_mic_sharing(Some("default")));
+        assert!(!entity.set_mic_sharing(Some("default")));
+        let mic = |entity: &EndpointConfig| -> StreamConfig {
+            entity
+                .streams
+                .iter()
+                .find(|stream| stream.mic_sharing)
+                .cloned()
+                .expect("a Mic output")
+        };
+        let added = mic(&entity);
+        assert_eq!(added.name, "Mic");
+        assert_eq!((added.channels, added.direction), (2, Direction::Out));
+        assert!(added.muted && added.class == SrClass::A);
+        assert_eq!(
+            entity.streams.len(),
+            before + 1,
+            "the others written down first"
+        );
+        assert!(entity.set_mic_unmuted(None, true));
+        assert!(!mic(&entity).muted);
+        assert!(entity.set_mic_held_off("dbus:run.foon", true));
+        assert!(mic(&entity).muted);
+        assert!(entity.set_mic_sharing(Some("pipewire:NODE=alsa_input.usb-C200")));
+        let moved = mic(&entity);
+        assert_eq!(moved.held_off_by, ["dbus:run.foon"]);
+        assert_eq!(moved.unmuted_by, [ALWAYS]);
+        assert!(matches!(moved.source(), Source::Voice { .. }));
+        assert!(entity.set_mic_held_off("dbus:run.foon", false));
+        assert!(!mic(&entity).muted);
+        let text = toml::to_string(&entity).expect("writes");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        assert!(entity.set_mic_sharing(None));
+        assert!(!entity.streams.iter().any(|stream| stream.mic_sharing));
+        assert!(!entity.set_mic_sharing(None));
     }
 
     /// triib 1.0's talkers and listeners read as entities of their one
