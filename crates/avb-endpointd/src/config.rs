@@ -761,6 +761,10 @@ pub struct EndpointConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub name: String,
+    /// The app that owns it, as [`Config::app_entity`] made or found it:
+    /// kept whatever a controller renames it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// How it takes calls between computers, where it does (see
     /// [`CallConfig`]); a change to it takes effect in place.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,6 +811,8 @@ struct EndpointEntry {
     #[serde(default)]
     model: Option<String>,
     name: String,
+    #[serde(default)]
+    app: Option<String>,
     #[serde(default)]
     call: Option<CallConfig>,
     #[serde(default = "eight")]
@@ -869,6 +875,7 @@ impl From<EndpointEntry> for EndpointConfig {
             is_default: entry.is_default,
             model: entry.model,
             name: entry.name,
+            app: entry.app,
             call: entry.call,
             streams,
             unknown: entry.unknown,
@@ -912,6 +919,7 @@ impl EndpointConfig {
             is_default: false,
             model: None,
             name: name.into(),
+            app: None,
             call: None,
             unknown: Unknown::default(),
             streams: vec![
@@ -988,6 +996,7 @@ impl EndpointConfig {
             is_default: true,
             model: Some(DEFAULT_MODEL.into()),
             name: name.into(),
+            app: None,
             call: None,
             unknown: Unknown::default(),
             streams: vec![
@@ -1343,7 +1352,97 @@ fn sink_of(audio: Option<&str>, first_channel: u16) -> Sink {
     }
 }
 
+/// A stream an app asks its entity to have, a ring: its name, channels
+/// and ring size follow the app at each ask, its format only as it is
+/// made, so a controller's change stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStream {
+    pub out: bool,
+    pub name: String,
+    pub channels: u16,
+    #[serde(
+        default,
+        with = "crate::hex::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub format: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_frames: Option<u32>,
+}
+
 impl Config {
+    /// The entity the app `app` owns, made named `name` where none is
+    /// its, or one named so that no app owns, the default aside, taken
+    /// as its: its instance, and whether anything changed. The app's
+    /// streams of each way are the entity's first, in order: those it
+    /// has take the app's name, channels and ring size, and the rest are
+    /// added after them, so no stream moves. `None` where no instance is
+    /// free.
+    pub fn app_entity(
+        &mut self,
+        app: &str,
+        name: &str,
+        streams: &[AppStream],
+    ) -> Option<(u8, bool)> {
+        let before = self.clone();
+        let owned = |endpoint: &EndpointConfig| endpoint.app.as_deref() == Some(app);
+        let unowned = |endpoint: &EndpointConfig| {
+            endpoint.app.is_none() && !endpoint.is_default && endpoint.name == name
+        };
+        let place = match self.endpoints.iter().position(owned) {
+            Some(place) => place,
+            None => match self.endpoints.iter().position(unowned) {
+                Some(place) => place,
+                None => {
+                    let instance = self.free_instance()?;
+                    self.endpoints.push(EndpointConfig {
+                        model: Some(DEFAULT_MODEL.into()),
+                        streams: Vec::new(),
+                        ..EndpointConfig::new(name, Some(instance))
+                    });
+                    self.endpoints.len() - 1
+                }
+            },
+        };
+        let entity = &mut self.endpoints[place];
+        entity.app = Some(app.into());
+        entity.instance = Some(entity.instance_at(place));
+        for (out, direction) in [(true, Direction::Out), (false, Direction::In)] {
+            let mut places: Vec<usize> = (0..entity.streams.len())
+                .filter(|&at| entity.streams[at].direction == direction)
+                .collect();
+            places.reverse();
+            for asked in streams.iter().filter(|stream| stream.out == out) {
+                let Some(at) = places.pop() else {
+                    entity.streams.push(StreamConfig {
+                        name: asked.name.clone(),
+                        channels: asked.channels,
+                        audio: Some(RING.into()),
+                        format: asked.format.map(|format| format!("{format:#018x}")),
+                        ring_frames: asked.ring_frames,
+                        ..StreamConfig::new(direction)
+                    });
+                    continue;
+                };
+                let kept = &mut entity.streams[at];
+                kept.name.clone_from(&asked.name);
+                kept.channels = asked.channels;
+                kept.audio = Some(RING.into());
+                kept.ring_frames = asked.ring_frames;
+            }
+        }
+        let instance = entity.instance_at(place);
+        Some((instance, *self != before))
+    }
+
+    /// Takes the entity the app `app` owns away: whether it had one.
+    pub fn remove_app_entity(&mut self, app: &str) -> bool {
+        let before = self.endpoints.len();
+        self.endpoints
+            .retain(|endpoint| endpoint.is_default || endpoint.app.as_deref() != Some(app));
+        self.endpoints.len() != before
+    }
+
     /// Writes down each entity's instance, which its place in the list
     /// gives one without, so removing an entry above it leaves its entity
     /// ID as it is.
@@ -2966,5 +3065,134 @@ mod tests {
         assert!(read.is_pinned(&stream));
         assert!(read.default_entity().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn room(out: bool, name: &str) -> AppStream {
+        AppStream {
+            out,
+            name: name.into(),
+            channels: 2,
+            format: Some(0x0205_0220_0080_6000),
+            ring_frames: out.then_some(65536),
+        }
+    }
+
+    /// An app's entity is made at the lowest free instance, found again by
+    /// the app, and changes nothing when asked for again as it is.
+    #[test]
+    fn an_app_entity_is_made_once_and_found_again() {
+        let mut config = Config {
+            endpoints: vec![EndpointConfig::default_entity("Desk", DEFAULT_INSTANCE)],
+            ..Config::default()
+        };
+        let streams = [room(false, "Room 1 mic"), room(true, "Room 1 speaker")];
+        assert_eq!(
+            config.app_entity("lanears", "lanears", &streams),
+            Some((0, true))
+        );
+        let made = &config.endpoints[1];
+        assert_eq!(made.app.as_deref(), Some("lanears"));
+        assert_eq!(made.model.as_deref(), Some(DEFAULT_MODEL));
+        let speaker = made
+            .streams
+            .iter()
+            .find(|stream| stream.direction == Direction::Out);
+        let speaker = speaker.unwrap();
+        assert!(speaker.is_ring());
+        assert_eq!(speaker.ring_frames, Some(65536));
+        assert_eq!(speaker.format.as_deref(), Some("0x0205022000806000"));
+        // A controller renames it and changes a format: both stand.
+        config.endpoints[1].name = "Kitchen".into();
+        config.endpoints[1].streams[0].format = Some("0x020502200080c000".into());
+        assert_eq!(
+            config.app_entity("lanears", "lanears", &streams),
+            Some((0, false))
+        );
+        assert_eq!(config.endpoints[1].name, "Kitchen");
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("app = \"lanears\""), "{text}");
+        assert!(config.remove_app_entity("lanears"));
+        assert!(!config.remove_app_entity("lanears"));
+        assert_eq!(config.endpoints.len(), 1);
+    }
+
+    /// An entity named as the app asks that no app owns becomes the app's,
+    /// keeping its instance; its streams take the app's names in place and
+    /// those it lacks are added after, so none moves.
+    #[test]
+    fn an_app_takes_its_entity_named_as_before() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [[endpoint]]
+            instance = 114
+            model = "avb-endpointd"
+            name = "lanears"
+
+            [[endpoint.stream]]
+            direction = "in"
+            name = "Room mic"
+            channels = 2
+            audio = "ring"
+            format = "0x020502200080c000"
+            bound = "0x8c1f6436c1300000:0"
+
+            [[endpoint.stream]]
+            direction = "out"
+            name = "Room speaker"
+            channels = 2
+            audio = "ring"
+            ring_frames = 65536
+            "#,
+        )
+        .unwrap();
+        let streams: Vec<AppStream> = (1..=4)
+            .flat_map(|at| {
+                [
+                    room(false, &format!("Room {at} mic")),
+                    room(true, &format!("Room {at} speaker")),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            config.app_entity("lanears", "lanears", &streams),
+            Some((114, true))
+        );
+        let entity = &config.endpoints[0];
+        let names = |direction: Direction| -> Vec<&str> {
+            let streams = entity
+                .streams
+                .iter()
+                .filter(|stream| stream.direction == direction);
+            streams.map(|stream| stream.name.as_str()).collect()
+        };
+        assert_eq!(
+            names(Direction::In),
+            ["Room 1 mic", "Room 2 mic", "Room 3 mic", "Room 4 mic"]
+        );
+        assert_eq!(names(Direction::Out)[0], "Room 1 speaker");
+        // The first mic keeps its format and binding; those added take the app's.
+        assert_eq!(
+            entity.streams[0].format.as_deref(),
+            Some("0x020502200080c000")
+        );
+        assert_eq!(
+            entity.streams[0].bound.as_deref(),
+            Some("0x8c1f6436c1300000:0")
+        );
+        assert_eq!(
+            entity.streams[2].format.as_deref(),
+            Some("0x0205022000806000")
+        );
+        // The default entity is never taken, whatever its name.
+        let mut config = Config {
+            endpoints: vec![EndpointConfig::default_entity("lanears", DEFAULT_INSTANCE)],
+            ..Config::default()
+        };
+        assert_eq!(
+            config.app_entity("lanears", "lanears", &streams),
+            Some((0, true))
+        );
+        assert_eq!(config.endpoints.len(), 2);
+        assert!(!config.remove_app_entity("nobody"));
     }
 }

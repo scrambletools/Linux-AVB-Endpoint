@@ -504,7 +504,7 @@ ring_frames = 16384   # a power of two, 4096 to 262144; 16384 if left out
   writes in the ring, the daemon reads only the queue's bounds and the
   wake interval, and trusts neither for where it reads or writes.
 - **The client** is `avb_endpointd::ring`, behind the `ring` feature,
-  which needs libc alone.
+  which adds libc to the crate's own serde and toml.
 - **Binding** (the user, 2026-11-15, for lanears): an app with no
   controller of its own binds its streams on the same socket, naming
   its stream as it does to attach, and the other device's stream by
@@ -523,6 +523,40 @@ ring_frames = 16384   # a power of two, 4096 to 262144; 16384 if left out
   output. A controller that only apps' binds started releases no
   device's listeners, as one running for the network devices does.
   Released in avb-endpointd 0.3.2.
+- **An app's own entity** (the user, 2026-12-11, "build the lanears
+  API too", so lanears installs with no file to edit):
+  `App::entity(app, name, streams)` makes the entity `app` owns, named
+  `name`, with `streams` as rings, and answers once it runs with its
+  rings made: its instance, entity ID and each stream's place, in the
+  order asked. The daemon keeps it in the file like any other, with
+  `app = "<app>"`, which it finds it by, so a controller's rename loses
+  nothing. An entity named `name` that no app owns, the default aside,
+  becomes the app's, keeping its instance and entity ID. The app's
+  streams of each way are the entity's first, in order: those it has
+  take the app's name, channels and `ring_frames` at each ask, and the
+  rest are added after them, so no stream moves. A stream's `format`
+  counts only as it is made, so a controller's change stands. A change
+  to an entity's streams starts all of them again, briefly, so an app
+  asks for every stream it may use at once. Asking again for an entity
+  as it is changes nothing. `App::remove_entity(app)` takes it away, as
+  on uninstall. An entity that doesn't start in 10 s is refused.
+- **The network:** `App::entities()` lists the entities the daemon's
+  controller has read whole: entity and model ID, name, vendor and
+  model names, MAC, whether this computer advertises it, and each
+  stream input's and output's index, name, kind (audio, video or
+  clock), current format, the formats it offers, its channels and, for
+  an input, the output it is bound to. The first ask starts the
+  controller where it isn't running and answers once it has had 3 s to
+  read the network. `App::watch()` opens a connection of its own that
+  tells each entity already read as arrived, then those that arrive,
+  change (a name, format or binding) and depart, at most each 100 ms;
+  its descriptor polls. A watch that falls behind is closed, and the
+  app watches again.
+- **The messages** for these are TOML after a kind octet, `T` asked and
+  `S` answered, and the version, with 64-bit numbers as hex text. A
+  daemon without them answers the bad request it always has, which the
+  client gives as `Error::Unsupported`; `features` lists `app-entity`
+  and `app-network` where they are.
 - **Later on the same socket:** vendor-defined CONTROLs and Scramble
   OUI vendor-unique AECP for an app's entity.
 

@@ -38,8 +38,14 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering, fe
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+mod network;
 #[cfg(feature = "daemon")]
 pub mod serve;
+
+pub use crate::config::AppStream;
+#[cfg(feature = "daemon")]
+pub(crate) use network::{AppAnswer, AppAsk, PACKET_MAX, hung_up, read_ask, send_now};
+pub use network::{AppEntity, NetEntity, NetEvent, NetStream, StreamKind, Watch};
 
 /// The frames a ring holds where its stream's configuration names none,
 /// about 340 ms at 48 kHz, and the fewest and most it may.
@@ -358,7 +364,9 @@ pub fn socket_path(interface: &str) -> Option<PathBuf> {
 /// A stream of one of the daemon's entities: the entity's instance, and
 /// the stream's place among its inputs or outputs as the configuration
 /// lists them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StreamRef {
     pub instance: u8,
     pub index: u16,
@@ -390,6 +398,10 @@ pub enum Error {
     TooLate,
     /// Outbound, the frames to change are not queued.
     NotQueued,
+    /// The daemon is older, and has no such ask.
+    Unsupported,
+    /// The daemon would not, and says why.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
@@ -404,6 +416,8 @@ impl fmt::Display for Error {
             Error::Full { room } => write!(formatter, "room for {room} frames only"),
             Error::TooLate => write!(formatter, "too late"),
             Error::NotQueued => write!(formatter, "not queued"),
+            Error::Unsupported => write!(formatter, "the daemon is older, without it"),
+            Error::Refused(why) => write!(formatter, "the daemon refused: {why}"),
         }
     }
 }
@@ -468,8 +482,11 @@ fn read_attach(message: &[u8]) -> Option<(bool, StreamRef)> {
 /// A stream on another device, as ACMP names one: its entity's ID, and
 /// the stream's index among that entity's outputs, for a talker, or its
 /// inputs, for a listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Remote {
+    #[serde(with = "crate::hex::number")]
     pub entity: u64,
     pub index: u16,
 }
@@ -544,9 +561,6 @@ const UNBIND: u8 = b'U';
 const BOUND: u8 = b'Q';
 const BIND_LEN: usize = 24;
 const BIND_ANSWER_LEN: usize = 16;
-/// The longest request the daemon reads.
-#[cfg_attr(not(feature = "daemon"), allow(dead_code))]
-const REQUEST_LEN: usize = 32;
 const DONE: u8 = ATTACHED;
 const NO_STREAM: u8 = 4;
 const FORMAT: u8 = 5;
@@ -863,6 +877,8 @@ fn file_len(fd: BorrowedFd<'_>) -> io::Result<usize> {
 /// controller.
 pub struct App {
     socket: Arc<OwnedFd>,
+    /// Where it connected, for a watch's connection of its own.
+    path: PathBuf,
     /// Held from a request to its answer, so that two threads asking at
     /// once each read their own.
     asking: Mutex<()>,
@@ -884,6 +900,7 @@ impl App {
     pub fn connect_at(path: &Path) -> io::Result<App> {
         Ok(App {
             socket: Arc::new(connect(path)?),
+            path: path.to_owned(),
             asking: Mutex::new(()),
         })
     }

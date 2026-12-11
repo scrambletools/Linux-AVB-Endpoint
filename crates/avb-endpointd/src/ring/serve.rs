@@ -13,9 +13,9 @@ use std::thread::JoinHandle;
 use avb_stream::audio::{Arrived, Block, BlockSink, BlockSource};
 
 use super::{
-    ANSWER, ATTACHED, Asked, BAD_REQUEST, Flags, MAGIC, Map, NO_RING, NO_TIME, REQUEST_LEN,
-    Settled, Shape, StreamRef, TAKEN, VERSION, View, address, read_attach, receive, send,
-    seqpacket, socket_path,
+    ANSWER, ATTACHED, AppAnswer, AppAsk, Asked, BAD_REQUEST, Flags, MAGIC, Map, NO_RING, NO_TIME,
+    PACKET_MAX, Settled, Shape, StreamRef, TAKEN, VERSION, View, address, read_ask, read_attach,
+    receive, send, seqpacket, socket_path,
 };
 
 /// Inbound, a block presented further ahead than this counts as early.
@@ -432,10 +432,18 @@ impl Drop for Server {
     }
 }
 
-/// Where the socket's thread hands apps' binds, unbinds and looks, each
-/// with its answer to send: to the daemon's runtime, which has the
-/// entities and the controller.
-pub(crate) type Binds = Box<dyn Fn(Asked, Answer) + Send>;
+/// Where the socket's thread hands apps' binds, unbinds and looks, and
+/// their asks for their own entity and the network, each with its answer
+/// to send: to the daemon's runtime, which has the entities and the
+/// controller.
+pub(crate) type Binds = Box<dyn Fn(Request, Answer) + Send>;
+
+/// An app's bind, unbind or look, or its ask in TOML.
+#[derive(Debug)]
+pub(crate) enum Request {
+    Bind(Asked),
+    App(AppAsk),
+}
 
 /// The answer to one app's bind, unbind or look, sent once from wherever
 /// it is settled: the app waits for it, and asks nothing else meanwhile.
@@ -449,6 +457,17 @@ impl Answer {
         // An app gone meanwhile has no one to tell.
         let _ = send(self.socket.as_fd(), &settled.encode(), &[]);
     }
+
+    pub(crate) fn send_app(self, answer: &AppAnswer) {
+        if let Ok(packet) = super::network::packet(super::network::ANSWERED, answer) {
+            let _ = send(self.socket.as_fd(), &packet, &[]);
+        }
+    }
+
+    /// The app's connection, kept to send it what changes.
+    pub(crate) fn into_socket(self) -> OwnedFd {
+        self.socket
+    }
 }
 
 /// An app's connection, and the rings it attached: weakly, so a ring
@@ -460,6 +479,7 @@ struct Client {
 
 fn serve(listener: &OwnedFd, rings: &Rings, binds: Option<&Binds>, stop: &AtomicBool) {
     let mut clients: Vec<Client> = Vec::new();
+    let mut message = vec![0u8; PACKET_MAX];
     while !stop.load(Ordering::Relaxed) {
         let mut polls: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd())
             .chain(clients.iter().map(|client| client.socket.as_raw_fd()))
@@ -481,7 +501,6 @@ fn serve(listener: &OwnedFd, rings: &Rings, binds: Option<&Binds>, stop: &Atomic
             if events == 0 {
                 continue;
             }
-            let mut message = [0u8; REQUEST_LEN];
             let gone = if events & libc::POLLIN != 0 {
                 let received = receive(clients[place].socket.as_fd(), &mut message);
                 match received {
@@ -528,9 +547,13 @@ fn answer(
 ) -> io::Result<()> {
     let reply = |status: u8| [ANSWER, status, 0, 0, 0, 0, 0, 0];
     let socket = clients[place].socket.as_fd();
-    if let (Some(asked), Some(binds)) = (Asked::decode(message), binds) {
+    let request = match message.first() {
+        Some(&super::network::ASK) => read_ask(message).map(Request::App),
+        _ => Asked::decode(message).map(Request::Bind),
+    };
+    if let (Some(request), Some(binds)) = (request, binds) {
         let socket = socket.try_clone_to_owned()?;
-        binds(asked, Answer { socket });
+        binds(request, Answer { socket });
         return Ok(());
     }
     let Some(key) = read_attach(message) else {
@@ -563,7 +586,7 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring::{App, BindError, Error, Flags as RingFlags, Remote};
+    use crate::ring::{App, AppEntity, BindError, Error, Flags as RingFlags, Remote};
     use std::time::Duration;
 
     /// A server on a socket of its own, with the given rings.
@@ -789,11 +812,96 @@ mod tests {
         ));
         let (asked_sender, asked) = std::sync::mpsc::channel();
         let binds: Binds = Box::new(move |request, answer: Answer| {
-            let _ = asked_sender.send(request);
-            std::thread::spawn(move || answer.send(settle(request)));
+            let Request::Bind(asked) = request else {
+                return;
+            };
+            let _ = asked_sender.send(asked);
+            std::thread::spawn(move || answer.send(settle(asked)));
         });
         let server = Server::start_binding(path.clone(), Rings::default(), Some(binds)).unwrap();
         (server, path, asked)
+    }
+
+    /// A server answering apps' TOML asks as `answer` has them: a watch
+    /// gets each answer as an event, anything else the first.
+    fn served_apps(answer: fn(&AppAsk) -> Vec<AppAnswer>) -> (Server, PathBuf) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "avb-apps-test-{}-{}.app",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let binds: Binds = Box::new(move |request, reply: Answer| {
+            let Request::App(ask) = request else {
+                return;
+            };
+            let answers = answer(&ask);
+            if ask == AppAsk::Watch {
+                let socket = reply.into_socket();
+                for event in &answers {
+                    assert!(crate::ring::send_now(socket.as_fd(), event));
+                }
+                std::mem::forget(socket);
+            } else if let Some(first) = answers.first() {
+                reply.send_app(first);
+            }
+        });
+        let server = Server::start_binding(path.clone(), Rings::default(), Some(binds)).unwrap();
+        (server, path)
+    }
+
+    #[test]
+    fn an_app_asks_for_its_entity_and_watches_the_network() {
+        let (_server, path) = served_apps(|ask| match ask {
+            AppAsk::Entity { streams, .. } => vec![AppAnswer::Entity(AppEntity {
+                instance: 0,
+                entity_id: 0xa010_a3ff_70a8_1140,
+                inputs: Vec::new(),
+                outputs: (0..streams.len() as u16)
+                    .map(|index| StreamRef { instance: 0, index })
+                    .collect(),
+            })],
+            AppAsk::RemoveEntity { .. } => vec![AppAnswer::Refused {
+                why: "lanears has no entity".into(),
+            }],
+            AppAsk::Entities => vec![AppAnswer::Entities {
+                entities: Vec::new(),
+            }],
+            AppAsk::Watch => vec![AppAnswer::Departed {
+                entity_id: 0xe8f6_0ae0_9721_0000,
+            }],
+        });
+        let app = App::connect_at(&path).unwrap();
+        let speaker = crate::config::AppStream {
+            out: true,
+            name: "Room 1 speaker".into(),
+            channels: 2,
+            format: None,
+            ring_frames: None,
+        };
+        let entity = app.entity("lanears", "lanears", &[speaker]).unwrap();
+        assert_eq!(
+            entity.outputs,
+            [StreamRef {
+                instance: 0,
+                index: 0
+            }]
+        );
+        assert!(
+            matches!(app.remove_entity("lanears"), Err(Error::Refused(why)) if why.contains("no entity"))
+        );
+        assert_eq!(app.entities().unwrap(), Vec::new());
+        let mut watch = app.watch().unwrap();
+        assert_eq!(
+            watch.event().unwrap(),
+            crate::ring::NetEvent::Departed(0xe8f6_0ae0_9721_0000)
+        );
+        assert_eq!(watch.try_event().unwrap(), None);
+        // A daemon that serves rings alone says it has no such ask.
+        let path = path.with_extension("rings");
+        let _rings = Server::start_at(path.clone(), Rings::default()).unwrap();
+        let app = App::connect_at(&path).unwrap();
+        assert!(matches!(app.entities(), Err(Error::Unsupported)));
     }
 
     const TALKER: Remote = Remote {

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -50,8 +51,10 @@ use crate::meters::{self, Meters, StreamMeter};
 use crate::model::Identity;
 use crate::port::{Port, VLAN};
 use crate::profile;
-use crate::ring::serve::{Answer, Binds, Ring, Rings, Server as RingServer};
-use crate::ring::{Asked, Remote, Settled, StreamRef};
+use crate::ring::serve::{Answer, Binds, Request as AppRequest, Ring, Rings, Server as RingServer};
+use crate::ring::{
+    AppAnswer, AppAsk, AppEntity, AppStream, Asked, NetEntity, Remote, Settled, StreamRef,
+};
 use crate::sharing::{self, Server, Sharers};
 use crate::signal;
 use crate::status::{
@@ -244,6 +247,43 @@ enum Input {
     /// An app asked on the app socket to bind or unbind one of the
     /// entities' streams, or what one is bound to, with its answer.
     AppAsked(Asked, Answer),
+    /// An app asked on the app socket for its own entity, or to remove
+    /// it, or for the network's entities, or to watch them.
+    AppAsk(AppAsk, Answer),
+}
+
+/// An app's ask for its entity, answered once the entity runs with the
+/// streams asked and their rings.
+struct EntityWaiting {
+    until: Duration,
+    app: String,
+    asked: Vec<AppStream>,
+    answer: Answer,
+}
+
+/// How long an app's entity has to start before its ask is refused.
+const ENTITY_WAIT: Duration = Duration::from_secs(10);
+
+/// How often apps watching the network are told what changed, at most.
+const TELL_NETWORK_EVERY: Duration = Duration::from_millis(100);
+
+/// What apps watching the network are told, from what they were told
+/// to what was read since: those new, changed and gone.
+fn net_events(told: &BTreeMap<u64, NetEntity>, read: &BTreeMap<u64, NetEntity>) -> Vec<AppAnswer> {
+    let mut events: Vec<AppAnswer> = read
+        .iter()
+        .filter_map(|(id, entity)| match told.get(id) {
+            None => Some(AppAnswer::Arrived(entity.clone())),
+            Some(before) if before != entity => Some(AppAnswer::Changed(entity.clone())),
+            Some(_) => None,
+        })
+        .collect();
+    events.extend(
+        told.keys()
+            .filter(|id| !read.contains_key(id))
+            .map(|&entity_id| AppAnswer::Departed { entity_id }),
+    );
+    events
 }
 
 /// Milan's media clock stream format: CRF, an audio sample clock at
@@ -1820,6 +1860,18 @@ pub struct Runtime {
     /// controller to find their listener, until when, and those it is
     /// carrying out, by its command.
     app_waiting: Vec<(Duration, Asked, Answer)>,
+    entity_waiting: Vec<EntityWaiting>,
+    /// Apps' looks at the network, answered once the controller has had
+    /// time to read it.
+    entities_waiting: Vec<(Duration, Answer)>,
+    /// When the controller started.
+    controller_since: Option<Duration>,
+    /// The apps watching the network, what they were told of it, as of
+    /// the controller's revision, and when.
+    watchers: Vec<std::os::fd::OwnedFd>,
+    net_told: BTreeMap<u64, NetEntity>,
+    net_revision: Option<u64>,
+    net_told_at: Duration,
     app_commands: HashMap<CommandId, (Asked, Answer)>,
     /// The listeners apps had bound to their outputs, each to which,
     /// before the controller reads them so.
@@ -2116,8 +2168,12 @@ impl Runtime {
             endpoint.make_missing_rings();
         }
         let rings = Rings::default();
-        let binds: Binds = Box::new(move |asked: Asked, answer: Answer| {
-            let _ = app_sender.send(Input::AppAsked(asked, answer));
+        let binds: Binds = Box::new(move |request: AppRequest, answer: Answer| {
+            let input = match request {
+                AppRequest::Bind(asked) => Input::AppAsked(asked, answer),
+                AppRequest::App(ask) => Input::AppAsk(ask, answer),
+            };
+            let _ = app_sender.send(input);
         });
         let ring_server = crate::ring::socket_path(&interface)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no XDG_RUNTIME_DIR"))
@@ -2205,6 +2261,13 @@ impl Runtime {
             connections: Connections::new(u16::from(pools.talkers), u16::from(pools.listeners)),
             connecting: HashMap::new(),
             app_waiting: Vec::new(),
+            entity_waiting: Vec::new(),
+            entities_waiting: Vec::new(),
+            controller_since: None,
+            watchers: Vec::new(),
+            net_told: BTreeMap::new(),
+            net_revision: None,
+            net_told_at: Duration::ZERO,
             app_commands: HashMap::new(),
             app_listeners: HashMap::new(),
             app_controller: false,
@@ -2297,11 +2360,13 @@ impl Runtime {
             self.wake_waiting_videos();
             self.take_names_gone();
             self.update_mic_talkers();
+            self.answer_apps();
             let look = self.last_look.elapsed() >= Duration::from_secs(2);
             if look {
                 self.last_look = Clock::now();
                 self.note_audio_errors();
                 self.watch_call_apps();
+                self.drop_gone_watchers();
                 self.watch_cameras();
                 self.watch_camera_holders();
                 self.update_captures();
@@ -2371,6 +2436,7 @@ impl Runtime {
         // change in place, so they don't count.
         let settled = |entry: &EndpointConfig, instance: u8| EndpointConfig {
             instance: Some(instance),
+            app: None,
             call: None,
             unknown: crate::config::Unknown::default(),
             streams: entry
@@ -2637,6 +2703,7 @@ impl Runtime {
         let wanted = self.config.wants_devices() || self.app_controller;
         if wanted && self.discovery.is_none() {
             self.discovery = Some(Discovery::new(self.mac));
+            self.controller_since = Some(self.elapsed());
         } else if !wanted {
             self.discovery = None;
         }
@@ -3067,6 +3134,214 @@ impl Runtime {
             }
         }
         self.log_released(stream);
+    }
+
+    /// An app's ask for its own entity, to remove it, or for the network:
+    /// the entity's in the file, answered once it runs; the network's
+    /// once the controller has read it.
+    fn app_ask(&mut self, ask: AppAsk, answer: Answer) {
+        let refuse = |answer: Answer, why: String| answer.send_app(&AppAnswer::Refused { why });
+        let path = self.path.clone();
+        match ask {
+            AppAsk::Entity { app, name, streams } => {
+                if streams.is_empty() {
+                    refuse(answer, "no streams asked for".into());
+                    return;
+                }
+                let Some(path) = path else {
+                    refuse(answer, "the daemon runs without a file".into());
+                    return;
+                };
+                let edited = crate::config::edit_at(&path, |config| {
+                    config.app_entity(&app, &name, &streams)
+                });
+                match edited {
+                    Ok(Some((instance, changed))) => {
+                        if changed {
+                            self.touched = true;
+                            log(format!(
+                                "{}: {app}'s entity, instance {instance}, as {app} asked",
+                                self.file_name()
+                            ));
+                        }
+                        self.entity_waiting.push(EntityWaiting {
+                            until: self.elapsed() + ENTITY_WAIT,
+                            app,
+                            asked: streams,
+                            answer,
+                        });
+                    }
+                    Ok(None) => refuse(answer, "no instance is free".into()),
+                    Err(error) => refuse(answer, error.to_string()),
+                }
+            }
+            AppAsk::RemoveEntity { app } => {
+                let Some(path) = path else {
+                    refuse(answer, "the daemon runs without a file".into());
+                    return;
+                };
+                match crate::config::edit_at(&path, |config| config.remove_app_entity(&app)) {
+                    Ok(true) => {
+                        self.touched = true;
+                        log(format!(
+                            "{}: {app}'s entity removed, as {app} asked",
+                            self.file_name()
+                        ));
+                        answer.send_app(&AppAnswer::Done);
+                    }
+                    Ok(false) => refuse(answer, format!("{app} has no entity")),
+                    Err(error) => refuse(answer, error.to_string()),
+                }
+            }
+            AppAsk::Entities => {
+                self.start_app_controller("an app's look at the network");
+                let due = self.controller_since.unwrap_or_default() + FIND_LISTENER;
+                self.entities_waiting.push((due, answer));
+            }
+            AppAsk::Watch => {
+                self.start_app_controller("an app watching the network");
+                if self.watchers.is_empty() {
+                    self.net_told.clear();
+                    self.net_revision = None;
+                }
+                self.tell_network(true);
+                let watcher = answer.into_socket();
+                let told = self.net_told.values().all(|entity| {
+                    crate::ring::send_now(watcher.as_fd(), &AppAnswer::Arrived(entity.clone()))
+                });
+                if told {
+                    self.watchers.push(watcher);
+                }
+            }
+        }
+    }
+
+    fn start_app_controller(&mut self, why: &str) {
+        if self.discovery.is_none() {
+            self.app_controller = true;
+            self.update_discovery();
+            log(format!("controller started, for {why}"));
+        }
+    }
+
+    /// Answers apps' asks for their entities as they run, or refuses
+    /// those that took too long, and their looks at the network as it is
+    /// read; then tells those watching it what changed.
+    fn answer_apps(&mut self) {
+        let now = self.elapsed();
+        for waiting in std::mem::take(&mut self.entity_waiting) {
+            match self.app_entity(&waiting.app, &waiting.asked) {
+                Some(entity) => waiting.answer.send_app(&AppAnswer::Entity(entity)),
+                None if now >= waiting.until => {
+                    let why = format!("its entity did not start in {} s", ENTITY_WAIT.as_secs());
+                    waiting.answer.send_app(&AppAnswer::Refused { why });
+                }
+                None => self.entity_waiting.push(waiting),
+            }
+        }
+        if self.entities_waiting.iter().any(|(due, _)| *due <= now) {
+            let entities = self
+                .discovery
+                .as_ref()
+                .map(Discovery::net_entities)
+                .unwrap_or_default();
+            let (due, later) = std::mem::take(&mut self.entities_waiting)
+                .into_iter()
+                .partition(|(due, _)| *due <= now);
+            self.entities_waiting = later;
+            for (_, answer) in due {
+                answer.send_app(&AppAnswer::Entities {
+                    entities: entities.clone(),
+                });
+            }
+        }
+        self.tell_network(false);
+    }
+
+    /// The entity `app` owns as it runs with the streams `asked`, each with
+    /// its ring: none while it doesn't, as before the file is read again.
+    fn app_entity(&self, app: &str, asked: &[AppStream]) -> Option<AppEntity> {
+        let endpoint = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.config.app.as_deref() == Some(app))?;
+        let instance = endpoint.config.instance_at(endpoint.place);
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut refs = (Vec::new(), Vec::new());
+        for (out, direction) in [(false, Direction::In), (true, Direction::Out)] {
+            let places = (0..endpoint.streams.len())
+                .filter(|&place| endpoint.streams[place].direction == direction);
+            let order = if out {
+                &endpoint.out_streams
+            } else {
+                &endpoint.in_streams
+            };
+            let wanted: Vec<&AppStream> = asked.iter().filter(|stream| stream.out == out).collect();
+            let found: Vec<usize> = places.take(wanted.len()).collect();
+            if found.len() < wanted.len() {
+                return None;
+            }
+            for (wanted, place) in wanted.into_iter().zip(found) {
+                let stream = &endpoint.streams[place];
+                let alike = stream.name == wanted.name
+                    && stream.channels == wanted.channels
+                    && stream.ring_frames == wanted.ring_frames
+                    && stream.is_ring();
+                let index = order.iter().position(|&at| at == place)?;
+                let stream = StreamRef {
+                    instance,
+                    index: u16::try_from(index).ok()?,
+                };
+                if !alike || !rings.contains_key(&(out, stream)) {
+                    return None;
+                }
+                if out { &mut refs.1 } else { &mut refs.0 }.push(stream);
+            }
+        }
+        Some(AppEntity {
+            instance,
+            entity_id: endpoint.entity.entity_id().0,
+            inputs: refs.0,
+            outputs: refs.1,
+        })
+    }
+
+    /// Tells the apps watching the network what changed since they were
+    /// last told, as the controller read it, at most each 100 ms unless
+    /// `now`. An app that can't take it is dropped, to watch again.
+    fn tell_network(&mut self, now: bool) {
+        let since = self.elapsed();
+        if self.watchers.is_empty() && !now || !now && since < self.net_told_at + TELL_NETWORK_EVERY
+        {
+            return;
+        }
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+        let revision = discovery.revision();
+        if self.net_revision == Some(revision) {
+            return;
+        }
+        self.net_revision = Some(revision);
+        self.net_told_at = since;
+        let read: BTreeMap<u64, NetEntity> = discovery
+            .net_entities()
+            .into_iter()
+            .map(|entity| (entity.entity_id, entity))
+            .collect();
+        let events = net_events(&self.net_told, &read);
+        self.net_told = read;
+        self.watchers.retain(|watcher| {
+            events
+                .iter()
+                .all(|event| crate::ring::send_now(watcher.as_fd(), event))
+        });
+    }
+
+    /// Lets go of the watches of apps that went.
+    fn drop_gone_watchers(&mut self) {
+        self.watchers
+            .retain(|watcher| !crate::ring::hung_up(watcher.as_fd()));
     }
 
     /// Takes an app's bind, unbind or look from the app socket: an
@@ -4771,6 +5046,7 @@ impl Runtime {
             }
             Input::SharerAsked(id, request) => self.sharer_asked(id, request),
             Input::AppAsked(asked, answer) => self.app_asked(asked, answer),
+            Input::AppAsk(ask, answer) => self.app_ask(ask, answer),
             Input::SharerClosed(id) => {
                 let closed = self.sharers.close(id);
                 for declaration in closed.streams {
@@ -9593,6 +9869,39 @@ mod tests {
         assert_eq!(config.streams.last().unwrap().video_interval_frames(), 4);
         assert!(config.set_video_output(None));
         assert!(!config.streams.iter().any(StreamConfig::is_video_output));
+    }
+
+    /// Apps watching the network hear of each entity new, changed or gone since they were last told, and of nothing else.
+    #[test]
+    fn watchers_hear_what_changed() {
+        let entity = |id: u64, name: &str| NetEntity {
+            entity_id: id,
+            model_id: 1,
+            name: name.into(),
+            vendor_name: String::new(),
+            model_name: String::new(),
+            mac: [0; 6],
+            here: false,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let list = |entities: &[NetEntity]| -> BTreeMap<u64, NetEntity> {
+            entities
+                .iter()
+                .map(|entity| (entity.entity_id, entity.clone()))
+                .collect()
+        };
+        let told = list(&[entity(1, "amp"), entity(2, "mic"), entity(3, "desk")]);
+        let read = list(&[entity(1, "amp"), entity(2, "kitchen mic"), entity(4, "new")]);
+        assert_eq!(
+            net_events(&told, &read),
+            [
+                AppAnswer::Changed(entity(2, "kitchen mic")),
+                AppAnswer::Arrived(entity(4, "new")),
+                AppAnswer::Departed { entity_id: 3 },
+            ]
+        );
+        assert!(net_events(&read, &read).is_empty());
     }
 
     /// The Mic output comes after every other output, so adding it moves none, and takes holds in place, muted while one is held.

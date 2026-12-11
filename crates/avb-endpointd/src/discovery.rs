@@ -7,6 +7,7 @@
 //! as this computer's own entities get no network device: not the other
 //! daemon's on a second card on the same network, either.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use avb_net::MacAddress;
 use atdecc::stream_format::StreamFormat;
 
 use crate::devices::{FoundStream, RemoteStream};
+use crate::ring::{NetEntity, NetStream, Remote, StreamKind};
 
 /// A video talker output on another device that sends MJPEG, as the
 /// controller read it: a camera apps may show here.
@@ -55,6 +57,11 @@ pub struct Discovery {
     /// When to read the cards again.
     cards_due: Option<Instant>,
     changed: bool,
+    /// What it knows of the network changed this many times, for apps
+    /// watching it.
+    revision: u64,
+    /// The entities whose model it read whole since they came.
+    enumerated: HashSet<EntityId>,
     buffer: Vec<u8>,
     /// The commands the daemon asked for that finished, and how.
     finished: Vec<(CommandId, Outcome)>,
@@ -88,6 +95,8 @@ impl Discovery {
             cards: cards(Path::new(NET)),
             cards_due: None,
             changed: true,
+            revision: 0,
+            enumerated: HashSet::new(),
             buffer: vec![0; 1500],
             finished: Vec::new(),
         }
@@ -194,12 +203,22 @@ impl Discovery {
     fn take_events(&mut self) {
         while let Some(event) = self.controller.poll_event() {
             match event {
+                Event::EntityOffline(entity, _) | Event::EntityRestarted(entity) => {
+                    self.enumerated.remove(&entity);
+                    self.changed = true;
+                    self.revision += 1;
+                }
+                Event::EntityEnumerated(entity) => {
+                    self.enumerated.insert(entity);
+                    self.changed = true;
+                    self.revision += 1;
+                }
                 Event::EntityOnline(_)
-                | Event::EntityOffline(..)
-                | Event::EntityRestarted(_)
-                | Event::EntityEnumerated(_)
                 | Event::EntityModelChanged(_)
-                | Event::EnumerationFailed(..) => self.changed = true,
+                | Event::EnumerationFailed(..) => {
+                    self.changed = true;
+                    self.revision += 1;
+                }
                 Event::CommandFinished(command, outcome) => {
                     self.finished.push((command, outcome));
                 }
@@ -288,6 +307,86 @@ impl Discovery {
 }
 
 impl Discovery {
+    /// How many times what it knows of the network changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The entities whose model it read whole, this computer's among
+    /// them, by entity ID.
+    pub fn net_entities(&self) -> Vec<NetEntity> {
+        let mut listed = Vec::new();
+        for entity in self.controller.entities() {
+            let id = entity.entity_id();
+            if !self.enumerated.contains(&id) {
+                continue;
+            }
+            let Some(model) = self.controller.model(id) else {
+                continue;
+            };
+            let descriptor = model.entity();
+            let localized = |reference| model.localized(reference).unwrap_or_default().to_owned();
+            let streams = |input: bool| -> Vec<NetStream> {
+                let descriptor_type = if input {
+                    DescriptorType::STREAM_INPUT
+                } else {
+                    DescriptorType::STREAM_OUTPUT
+                };
+                model
+                    .streams(input)
+                    .map(|stream| {
+                        let format = model
+                            .stream_info(descriptor_type, stream.index)
+                            .map(|info| info.stream_format)
+                            .unwrap_or(stream.current_format);
+                        let kind = if stream.is_media_clock() {
+                            StreamKind::Clock
+                        } else if format.is_video() {
+                            StreamKind::Video
+                        } else {
+                            StreamKind::Audio
+                        };
+                        let bound_to = input
+                            .then(|| model.binding(stream.index)?.talker_stream())
+                            .flatten()
+                            .map(|(talker, index)| Remote {
+                                entity: talker.0,
+                                index,
+                            });
+                        NetStream {
+                            index: stream.index,
+                            name: stream.object_name.to_owned(),
+                            kind,
+                            current_format: format.0,
+                            formats: stream.formats().map(|offered| offered.0).collect(),
+                            channels: format.channels().unwrap_or_default(),
+                            bound_to,
+                        }
+                    })
+                    .collect()
+            };
+            listed.push(NetEntity {
+                entity_id: id.0,
+                model_id: entity.adp.entity_model_id.0,
+                name: model.entity_name().unwrap_or_default().to_owned(),
+                vendor_name: descriptor
+                    .as_ref()
+                    .map(|descriptor| localized(descriptor.vendor_name))
+                    .unwrap_or_default(),
+                model_name: descriptor
+                    .as_ref()
+                    .map(|descriptor| localized(descriptor.model_name))
+                    .unwrap_or_default(),
+                mac: entity.mac.0,
+                here: self.is_local(entity.mac),
+                inputs: streams(true),
+                outputs: streams(false),
+            });
+        }
+        listed.sort_by_key(|entity| entity.entity_id);
+        listed
+    }
+
     /// The video talker outputs of the entities read so far that offer
     /// MJPEG of a size, other than those advertised from this computer:
     /// a talker offering H.264 alone is no camera here.

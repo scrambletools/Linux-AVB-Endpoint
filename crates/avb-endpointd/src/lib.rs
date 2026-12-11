@@ -22,6 +22,7 @@ use avb_net::MacAddress;
 pub mod config;
 pub mod connections;
 pub mod devices;
+mod hex;
 pub mod meters;
 pub mod model;
 pub mod mux;

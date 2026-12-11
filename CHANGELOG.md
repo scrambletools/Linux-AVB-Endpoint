@@ -42,6 +42,16 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 ### Changes
 
+- Apps make their own entity through the app socket:
+  `App::entity(app, name, streams)` makes or finds the entity an app
+  owns, with its streams as rings, and keeps it in the file under
+  `app = "<app>"`, so lanears installs with no file to edit. An entity
+  named as the app asks that no app owns becomes the app's, keeping its
+  entity ID. `App::remove_entity` takes it away.
+- Apps see the network through the daemon's controller:
+  `App::entities()` lists the entities it has read, with their streams'
+  formats and bindings, and `App::watch()` tells those that arrive,
+  change and depart.
 - avb-media binds a listener to a talker already streaming to others in
   the format the talker sends, rather than unbinding the others to set
   the one asked, so a viewer never cuts a call. A call's own bind still

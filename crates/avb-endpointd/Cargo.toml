@@ -62,6 +62,10 @@ name = "ring_bind"
 required-features = ["ring"]
 
 [[example]]
+name = "app_entity"
+required-features = ["ring"]
+
+[[example]]
 name = "video_bind"
 required-features = ["ring"]
 

@@ -436,9 +436,10 @@ pub struct EndpointStatus {
 /// on a video input, `call` on an entity, and `capture` with `unmuted_by` and
 /// `video_lag_ns` on a video output and `[[local_camera]]` (`video-capture`),
 /// the capture's `self_view` camera (`video-self-view`), the Mic output
-/// with `[[local_microphone]]` (`mic-sharing`), and `held_off_by` on a
-/// camera's video output or the Mic output (`held-off`).
-pub const FEATURES: [&str; 10] = [
+/// with `[[local_microphone]]` (`mic-sharing`), `held_off_by` on a
+/// camera's video output or the Mic output (`held-off`), and the app
+/// socket's own entity (`app-entity`) and network (`app-network`) asks.
+pub const FEATURES: [&str; 12] = [
     "video",
     "cameras",
     "wake",
@@ -449,6 +450,8 @@ pub const FEATURES: [&str; 10] = [
     "video-self-view",
     "mic-sharing",
     "held-off",
+    "app-entity",
+    "app-network",
 ];
 
 /// One of a device's streams.
