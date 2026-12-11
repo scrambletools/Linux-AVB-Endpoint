@@ -2309,6 +2309,7 @@ impl Runtime {
         let settled = |entry: &EndpointConfig, instance: u8| EndpointConfig {
             instance: Some(instance),
             call: None,
+            unknown: crate::config::Unknown::default(),
             streams: entry
                 .streams
                 .iter()
@@ -2317,6 +2318,7 @@ impl Runtime {
                     least_delay: None,
                     unmuted_by: Vec::new(),
                     video_lag_ns: None,
+                    unknown: crate::config::Unknown::default(),
                     ..stream.clone()
                 })
                 .collect(),
@@ -8900,6 +8902,7 @@ mod tests {
         desk.config.call = Some(crate::config::CallConfig {
             name: "Desk".into(),
             wake: "dbus:run.plaa".into(),
+            unknown: crate::config::Unknown::default(),
         });
         assert_eq!(desk.call_watch().as_deref(), Some("run.plaa"));
         desk.call_app.answered(Open);
@@ -8938,6 +8941,7 @@ mod tests {
         endpoint.config.call = Some(crate::config::CallConfig {
             name: "Desk".into(),
             wake: "unit:plaa.service".into(),
+            unknown: crate::config::Unknown::default(),
         });
         assert_eq!(endpoint.call_watch(), None);
     }
@@ -8979,6 +8983,7 @@ mod tests {
         desk.config.call = Some(crate::config::CallConfig {
             name: "Desktop".into(),
             wake: "dbus:run.plaa".into(),
+            unknown: crate::config::Unknown::default(),
         });
         assert_eq!(
             waits(&desk),

@@ -379,6 +379,9 @@ pub struct StreamConfig {
     /// For a video output sending a camera, how much later its pictures are due, in ns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_lag_ns: Option<u64>,
+    /// Its settings this version doesn't know, written back as they were.
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// What [`EndpointConfig::set_video_unmuted`] keeps a camera on for when no app holds it.
@@ -397,6 +400,7 @@ impl StreamConfig {
     pub fn new(direction: Direction) -> Self {
         StreamConfig {
             direction,
+            unknown: Unknown::default(),
             clock: false,
             video: false,
             camera: false,
@@ -707,6 +711,9 @@ pub struct EndpointConfig {
     /// virtual audio device, when there are none.
     #[serde(rename = "stream", skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<StreamConfig>,
+    /// Its settings this version doesn't know, written back as they were.
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// How an entity takes calls between computers, written
@@ -723,6 +730,9 @@ pub struct CallConfig {
     /// The app that shows calls, `"dbus:<bus name>"`, as a stream's
     /// `wake` names one; a unit can't be given the call.
     pub wake: String,
+    /// Its settings this version doesn't know, written back as they were.
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// An endpoint as files have it: an entity of any streams, or triib
@@ -759,6 +769,8 @@ struct EndpointEntry {
     class: SrClass,
     #[serde(rename = "stream", default)]
     streams: Vec<StreamConfig>,
+    #[serde(flatten)]
+    unknown: Unknown,
 }
 
 #[derive(Deserialize, Default)]
@@ -801,6 +813,7 @@ impl From<EndpointEntry> for EndpointConfig {
             name: entry.name,
             call: entry.call,
             streams,
+            unknown: entry.unknown,
         }
     }
 }
@@ -842,6 +855,7 @@ impl EndpointConfig {
             model: None,
             name: name.into(),
             call: None,
+            unknown: Unknown::default(),
             streams: vec![
                 StreamConfig::new(Direction::Out),
                 StreamConfig::new(Direction::In),
@@ -917,6 +931,7 @@ impl EndpointConfig {
             model: Some(DEFAULT_MODEL.into()),
             name: name.into(),
             call: None,
+            unknown: Unknown::default(),
             streams: vec![
                 stream(Direction::Out, "Playback"),
                 stream(Direction::In, "Listen"),
@@ -953,6 +968,11 @@ impl EndpointConfig {
         let wanted = call.map(|(name, wake)| CallConfig {
             name: name.trim().to_owned(),
             wake: wake.to_owned(),
+            unknown: self
+                .call
+                .as_ref()
+                .map(|kept| kept.unknown.clone())
+                .unwrap_or_default(),
         });
         let mut changed = self.call != wanted;
         self.call = wanted;
@@ -1660,6 +1680,13 @@ pub fn triib_entities_at(path: &Path, interface: &str) -> Option<Config> {
     config.pin_instances();
     for endpoint in &mut config.endpoints {
         endpoint.model.get_or_insert_with(|| "triib".into());
+        endpoint.unknown = Unknown::default();
+        if let Some(call) = &mut endpoint.call {
+            call.unknown = Unknown::default();
+        }
+        for stream in &mut endpoint.streams {
+            stream.unknown = Unknown::default();
+        }
     }
     Some(config)
 }
@@ -2024,6 +2051,7 @@ mod tests {
             Some(CallConfig {
                 name: "Studio desk".into(),
                 wake: "dbus:run.plaa".into(),
+                unknown: Unknown::default(),
             })
         );
         // A call stream each way, after Playback and Listen.
@@ -2429,6 +2457,73 @@ mod tests {
         edit_at(&path, |config| config.avb_lite = LiteChoice::default()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("avb_lite = \"off\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An entity's, a call's and a stream's settings a newer version wrote come back after an edit by this one.
+    #[test]
+    fn an_edit_keeps_each_entry_settings_it_does_not_know() {
+        let dir = scratch("unknown-entries");
+        let path = dir.join("enp5s0.toml");
+        std::fs::write(
+            &path,
+            "[[endpoint]]\ninstance = 112\ndefault = true\nname = \"desk\"\nfuture_entity = \"kept\"\n\
+             call = { name = \"Desk\", wake = \"dbus:run.plaa\", future_call = 1 }\n\
+             [endpoint.future_entity_table]\nwhat = \"kept\"\n\
+             [[endpoint.stream]]\ndirection = \"out\"\nvideo = true\nname = \"Video\"\nchannels = 0\n\
+             future_stream = [\"kept\"]\n\
+             [endpoint.stream.future_stream_table]\nwhat = \"kept\"\n\
+             [[endpoint.stream]]\ndirection = \"in\"\nname = \"Listen\"\n",
+        )
+        .unwrap();
+        let read = load(&path).unwrap();
+        let entity = &read.endpoints[0];
+        assert_eq!(entity.unknown.0.len(), 2, "{:?}", entity.unknown);
+        assert_eq!(entity.call.as_ref().unwrap().unknown.0.len(), 1);
+        assert_eq!(
+            entity.streams[0].unknown.0.len(),
+            2,
+            "{:?}",
+            entity.streams[0].unknown
+        );
+        assert!(entity.streams[1].unknown.0.is_empty());
+        assert!(read.unknown.0.is_empty(), "{:?}", read.unknown);
+        edit_at(&path, |config| {
+            let entity = config.default_entity_mut().unwrap();
+            entity.name = "renamed".into();
+            entity.set_call(Some(("Desk 2", "dbus:run.plaa")));
+            entity.streams[0].muted = true;
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let after = load(&path).unwrap();
+        let kept = &after.endpoints[0];
+        assert_eq!(kept.name, "renamed");
+        assert_eq!(kept.call.as_ref().unwrap().name, "Desk 2");
+        assert!(kept.streams[0].muted);
+        assert_eq!(kept.unknown, entity.unknown, "{text}");
+        assert_eq!(
+            kept.call.as_ref().unwrap().unknown,
+            entity.call.as_ref().unwrap().unknown,
+            "{text}"
+        );
+        assert_eq!(kept.streams[0].unknown, entity.streams[0].unknown, "{text}");
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        let written = &table["endpoint"][0];
+        assert_eq!(written["future_entity"].as_str(), Some("kept"));
+        assert_eq!(
+            written["future_entity_table"]["what"].as_str(),
+            Some("kept")
+        );
+        assert_eq!(written["call"]["future_call"].as_integer(), Some(1));
+        assert_eq!(
+            written["stream"][0]["future_stream"][0].as_str(),
+            Some("kept")
+        );
+        assert_eq!(
+            written["stream"][0]["future_stream_table"]["what"].as_str(),
+            Some("kept")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

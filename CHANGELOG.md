@@ -70,6 +70,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   that takes calls, a video input or output waits 2 s before it wakes its
   app, and wakes nothing if the Call input is bound and listening by
   then, whichever the call bound first.
+- An edit to the file kept its top-level settings this version doesn't
+  know, but dropped an entity's, a call's or a stream's. plaa 0.7.1
+  dropped a camera output's `capture` and `unmuted_by` this way. Each of
+  them is now written back as it was read, by apps built on this
+  version and later.
 
 ### Dependencies
 

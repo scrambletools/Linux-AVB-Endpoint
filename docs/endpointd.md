@@ -299,7 +299,11 @@ name = "Host entity 1"
 A top-level setting a version doesn't know, as a newer version's, is
 written back as it was by every edit from main after 0.3.5 on. 0.3.5 and
 earlier drop it: triib's 0.3.4 CLI dropped 0.3.5's
-`new_stream_id_on_change` this way.
+`new_stream_id_on_change` this way. An entity's, its call's and a
+stream's settings a version doesn't know are kept the same way from main
+after 0.5.0 on. Earlier versions drop them: plaa 0.7.1, built on
+avb-endpointd 0.4.1, dropped a camera output's `capture` and
+`unmuted_by` this way.
 
 ### The default entity
 
