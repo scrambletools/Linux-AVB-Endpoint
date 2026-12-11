@@ -60,6 +60,64 @@ pub struct DaemonStatus {
     /// pinned that are not on the network.
     #[serde(rename = "camera", default, skip_serializing_if = "Vec::is_empty")]
     pub cameras: Vec<CameraStatus>,
+    /// The V4L2 cameras on this computer, which a video output's `capture` can name.
+    #[serde(
+        rename = "local_camera",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub local_cameras: Vec<LocalCamera>,
+}
+
+/// A V4L2 camera on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LocalCamera {
+    /// Its path under /dev/v4l/by-id, which stays the same across plugs and restarts.
+    pub device: String,
+    /// The name its driver gives.
+    pub card: String,
+    /// The stream formats a video output sending it offers, in hex, the first current until a controller picks another.
+    pub formats: Vec<String>,
+    /// How it captures, each such as "mjpeg 1280x720 at 30".
+    pub modes: Vec<String>,
+    /// It gives only raw pictures, so every picture it sends is coded here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encoded_only: bool,
+    /// A video output here is sending it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_use: bool,
+    /// Its H.264's profile and level, such as "Constrained Baseline 4.0", once probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_profile: Option<String>,
+    /// The `profile_idc`, constraint flags and `level_idc` its H.264's SPS says, once probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_profile_idc: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_constraints: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_level_idc: Option<u8>,
+    /// Calls take its H.264: Constrained Baseline at level 4.0 or lower, once probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_call_ready: Option<bool>,
+}
+
+/// A video output sending a camera, as it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CaptureStatus {
+    pub device: String,
+    /// "off" while muted or no listener is ready, "idle" until the camera gives pictures, then "sending".
+    pub state: String,
+    /// How the camera captures while it does, such as "mjpeg 1280x720 at 30".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    /// Its pictures are coded here, not sent as the camera gives them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encoded: bool,
+    pub pictures: u64,
+    /// Pictures left out: too big for the reservation, or come while the last was still going.
+    pub dropped: u64,
 }
 
 /// A video talker output on another device, as a camera here.
@@ -353,8 +411,17 @@ pub struct EndpointStatus {
 /// `camera` on an input, `cameras` and `[[camera]]` in the file, `wake` on
 /// an input, `video` with `formats` and `interval_frames` and `wake` on an
 /// output (`video-output`), `dump` with `dump_limit_mb` and `dump_raw`
-/// on a video input, and `call` on an entity.
-pub const FEATURES: [&str; 6] = ["video", "cameras", "wake", "video-output", "dump", "call"];
+/// on a video input, `call` on an entity, and `capture` with `unmuted_by` and
+/// `video_lag_ns` on a video output and `[[local_camera]]` (`video-capture`).
+pub const FEATURES: [&str; 7] = [
+    "video",
+    "cameras",
+    "wake",
+    "video-output",
+    "dump",
+    "call",
+    "video-capture",
+];
 
 /// One of a device's streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +485,18 @@ pub struct StreamStatus {
     /// plays later than its presentation time says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_stamped_ns: Option<i64>,
+    /// For a video output sending a camera, how it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureStatus>,
+    /// For a video output sending a camera, why the camera can't be sent, where it can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_error: Option<String>,
+    /// For a video output sending a camera, the apps that turned it on, or "always".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmuted_by: Vec<String>,
+    /// For a video output sending a camera, how much later its pictures are due, in ns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_lag_ns: Option<u64>,
 }
 
 impl Default for StreamStatus {
@@ -439,6 +518,10 @@ impl Default for StreamStatus {
             playout_ns: None,
             capture_lag_ns: None,
             capture_stamped_ns: None,
+            capture: None,
+            capture_error: None,
+            unmuted_by: Vec::new(),
+            video_lag_ns: None,
         }
     }
 }
@@ -698,6 +781,19 @@ mod tests {
                 sizes: vec!["1280x960".into()],
                 state: CameraState::Connected,
                 ..CameraStatus::default()
+            }],
+            local_cameras: vec![LocalCamera {
+                device: "/dev/v4l/by-id/usb-Anker_PowerConf_C200-video-index0".into(),
+                card: "Anker PowerConf C200".into(),
+                formats: vec!["0x030200800001a05a".into(), "0x0302010000000000".into()],
+                modes: vec!["mjpeg 1280x720 at 30".into(), "h264 1920x1080 at 30".into()],
+                in_use: true,
+                h264_profile: Some("Constrained Baseline 4.0".into()),
+                h264_profile_idc: Some(66),
+                h264_constraints: Some(0xc0),
+                h264_level_idc: Some(40),
+                h264_call_ready: Some(true),
+                ..LocalCamera::default()
             }],
         };
         let text = toml::to_string(&status).unwrap();

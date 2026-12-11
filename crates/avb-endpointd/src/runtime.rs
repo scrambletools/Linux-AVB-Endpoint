@@ -463,6 +463,24 @@ struct OutputState {
     /// carry the stream to one.
     app_ready: u16,
     app_failed: bool,
+    /// For a video output sending a camera, its capture while it sends, and what it says of itself.
+    capture: Option<crate::capture::Capture>,
+    capture_shared: Arc<crate::capture::Shared>,
+}
+
+/// A camera on this computer as last listed.
+struct LocalCameraSeen {
+    path: PathBuf,
+    camera: crate::v4l2::Camera,
+    identity: String,
+}
+
+/// The bus check of an app holding a camera on: the answers read, and how many in a row said it's gone.
+#[derive(Default)]
+struct HolderWatch {
+    watch: crate::wake::AppWatch,
+    answers: u32,
+    gone_in_a_row: u8,
 }
 
 /// A talker here in AVB Lite, ours or a program's: where its copies go,
@@ -918,6 +936,12 @@ impl Endpoint {
                 if !stream.is_video_output() {
                     return Vec::new();
                 }
+                if let Some(device) = stream.capture_device() {
+                    return crate::capture::output_offers(
+                        std::path::Path::new(device),
+                        &stream.formats,
+                    );
+                }
                 let (offered, refused) = video::output_formats(&stream.offered_formats());
                 for format in refused {
                     log(format!(
@@ -1315,6 +1339,24 @@ impl Endpoint {
         }
     }
 
+    /// Gives its camera outputs the holders and lag `wanted` says, in place.
+    fn set_camera_settings(&mut self, wanted: &[StreamConfig]) {
+        for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
+            let Some(held) = self.streams.get_mut(at) else {
+                continue;
+            };
+            if !held.is_video_output() {
+                continue;
+            }
+            held.unmuted_by.clone_from(&wanted.unmuted_by);
+            held.video_lag_ns = wanted.video_lag_ns;
+            if let Some(kept) = self.config.streams.get_mut(at) {
+                kept.unmuted_by.clone_from(&wanted.unmuted_by);
+                kept.video_lag_ns = wanted.video_lag_ns;
+            }
+        }
+    }
+
     /// Mutes or unmutes its outputs as `wanted`, its configured streams
     /// as the file now has them, says: in place, each running talker
     /// sending silence or its source again from its next frame. The
@@ -1674,6 +1716,14 @@ pub struct Runtime {
     path: Option<PathBuf>,
     modified: Option<SystemTime>,
     last_look: Clock,
+    /// The cameras on this computer as last listed.
+    local_cameras: Vec<LocalCameraSeen>,
+    /// What probing cameras' H.264 found, as the shared file has it; the probes tried this run, and the one running.
+    probes: crate::capture::Probes,
+    probes_tried: HashSet<String>,
+    probing: Option<std::thread::JoinHandle<()>>,
+    /// The apps holding cameras on, each with its bus check.
+    holders: HashMap<String, HolderWatch>,
     /// The watch on the file's folder, and whether it heard the file
     /// change since the daemon last read it.
     _watch: Option<Watch>,
@@ -1948,6 +1998,8 @@ impl Runtime {
         ]));
         let mut used = Vec::new();
         let pools = Pools::of(&config);
+        let mut config = config;
+        let migrated = crate::capture::migrate(&mut config);
         let endpoints: Vec<Endpoint> = config
             .endpoints
             .iter()
@@ -2073,6 +2125,11 @@ impl Runtime {
             path,
             config,
             last_look: Clock::now(),
+            local_cameras: Vec::new(),
+            probes: crate::capture::Probes::default(),
+            probes_tried: HashSet::new(),
+            probing: None,
+            holders: HashMap::new(),
             _watch: config_watch,
             touched: false,
             held: HashMap::new(),
@@ -2104,6 +2161,15 @@ impl Runtime {
             _ring_server: ring_server,
         };
         runtime.publish_rings();
+        if !migrated.is_empty() {
+            for (instance, device) in &migrated {
+                log(format!(
+                    "{}: instance {instance}'s video output, which an app sent, sends {device} now, muted",
+                    runtime.file_name()
+                ));
+            }
+            runtime.write_back(|file| crate::capture::migrate_named(file, &migrated));
+        }
         Ok(runtime)
     }
 
@@ -2167,11 +2233,15 @@ impl Runtime {
             self.update_runs();
             self.write_meters();
             self.wake_waiting_videos();
+            self.take_names_gone();
             let look = self.last_look.elapsed() >= Duration::from_secs(2);
             if look {
                 self.last_look = Clock::now();
                 self.note_audio_errors();
                 self.watch_call_apps();
+                self.watch_cameras();
+                self.watch_camera_holders();
+                self.update_captures();
                 self.write_status();
                 self.retry_link();
                 self.release_held();
@@ -2183,6 +2253,7 @@ impl Runtime {
                 let file = self.file_name();
                 if self.apply(&config) {
                     log(format!("{file} changed, applied"));
+                    self.update_captures();
                     self.update_discovery();
                 } else {
                     log(format!("{file} changed, starting again"));
@@ -2244,6 +2315,8 @@ impl Runtime {
                 .map(|stream| StreamConfig {
                     muted: false,
                     least_delay: None,
+                    unmuted_by: Vec::new(),
+                    video_lag_ns: None,
                     ..stream.clone()
                 })
                 .collect(),
@@ -2374,6 +2447,7 @@ impl Runtime {
             let wanted = config.endpoints[place].stream_configs();
             endpoint.set_muted(&wanted, None);
             endpoint.set_least_delays(&wanted);
+            endpoint.set_camera_settings(&wanted);
         }
         if self.audio.is_none()
             && started
@@ -3681,6 +3755,341 @@ impl Runtime {
         }
     }
 
+    /// Starts or stops every camera output's capture as its listeners, mute and stream say.
+    fn update_captures(&mut self) {
+        for index in 0..self.endpoints.len() {
+            for at in 0..self.endpoints[index].outputs.len() {
+                let Ok(at) = u16::try_from(at) else {
+                    continue;
+                };
+                if self.endpoints[index]
+                    .out_config(at)
+                    .capture_device()
+                    .is_some()
+                {
+                    self.update_capture(Out(index, at));
+                }
+            }
+        }
+    }
+
+    /// Sends a video output's camera while a listener is ready and it's unmuted, starting again where its stream changed.
+    fn update_capture(&mut self, out: Out) {
+        let config = self.endpoints[out.0].out_config(out.1);
+        let Some(device) = config.capture_device().map(PathBuf::from) else {
+            return;
+        };
+        let lag = Duration::from_nanos(config.video_lag_ns.unwrap_or(0));
+        let on = !config.muted && self.output(out).app_ready > 0;
+        let wanted = if on { self.capture_target(out) } else { None };
+        let name = self.out_name(out);
+        let output = self.output_mut(out);
+        output.capture_shared.set_lag(lag);
+        let running = output
+            .capture
+            .as_ref()
+            .map(|capture| (&capture.device, &capture.target));
+        if running == wanted.as_ref().map(|target| (&device, target)) {
+            return;
+        }
+        let shared = output.capture_shared.clone();
+        if let Some(capture) = output.capture.take() {
+            drop(capture);
+            log(format!(
+                "{name}: the camera stops, {} pictures sent, {} dropped",
+                shared.pictures(),
+                shared.dropped()
+            ));
+        }
+        let Some(target) = wanted else {
+            return;
+        };
+        let clock = self.clock.clone();
+        match crate::capture::Capture::start(device.clone(), target, clock, shared.clone()) {
+            Ok(capture) => {
+                log(format!(
+                    "{name}: a listener is ready, sending {}",
+                    device.display()
+                ));
+                self.output_mut(out).capture = Some(capture);
+            }
+            Err(error) => {
+                log(format!("{name}: can't send {}: {error}", device.display()));
+                shared.set_error(Some(format!("{}: {error}", device.display())));
+            }
+        }
+    }
+
+    /// Where a camera output's stream goes, once MAAP has given it an address.
+    fn capture_target(&self, out: Out) -> Option<crate::capture::Target> {
+        let endpoint = &self.endpoints[out.0];
+        let (stream_id, destination) = endpoint.entity.output_stream(out.1)?;
+        if destination == UNADDRESSED {
+            return None;
+        }
+        let format = endpoint
+            .entity
+            .model()
+            .outputs
+            .get(usize::from(out.1))?
+            .current_format;
+        let frames = endpoint.out_config(out.1).video_interval_frames();
+        Some(crate::capture::Target {
+            interface: self.interface.clone(),
+            source: self.mac,
+            destination,
+            stream_id: stream_id.0,
+            vlan: VLAN,
+            pcp: CLASS_B_PRIORITY,
+            interval_frames: u8::try_from(frames).unwrap_or(u8::MAX),
+            transit_ns: endpoint
+                .entity
+                .max_transit_time(out.1)
+                .unwrap_or(video::OUTPUT_TRANSIT),
+            format,
+        })
+    }
+
+    /// Drops each app holding a camera on once two checks in a row find it gone from the session bus.
+    fn watch_camera_holders(&mut self) {
+        let held: HashSet<String> = self
+            .endpoints
+            .iter()
+            .flat_map(|endpoint| endpoint.streams.iter().take(endpoint.configured))
+            .filter(|stream| stream.capture_device().is_some())
+            .flat_map(|stream| stream.unmuted_by.iter().cloned())
+            .filter(|holder| {
+                matches!(
+                    crate::wake::Wake::parse(holder),
+                    Some(crate::wake::Wake::DBus(_))
+                )
+            })
+            .collect();
+        self.holders.retain(|holder, _| held.contains(holder));
+        if !held.is_empty() {
+            crate::wake::monitor_owners();
+        }
+        let mut gone = Vec::new();
+        for holder in held {
+            let Some(crate::wake::Wake::DBus(bus)) = crate::wake::Wake::parse(&holder) else {
+                continue;
+            };
+            let watch = self.holders.entry(holder.clone()).or_default();
+            let answers = watch.watch.answers();
+            if answers > watch.answers {
+                watch.answers = answers;
+                watch.gone_in_a_row = if watch.watch.get() == crate::wake::AppOpen::Closed {
+                    watch.gone_in_a_row.saturating_add(1)
+                } else {
+                    0
+                };
+            }
+            if watch.gone_in_a_row >= 2 {
+                gone.push(holder);
+            } else {
+                watch.watch.check(&bus);
+            }
+        }
+        for holder in gone {
+            self.holder_gone(&holder, "it has left the session bus");
+        }
+    }
+
+    /// Drops the camera holders whose bus names the bus monitor said lost their owner.
+    fn take_names_gone(&mut self) {
+        for name in crate::wake::names_gone() {
+            let holder = format!("dbus:{name}");
+            if self.holders.contains_key(&holder) {
+                self.holder_gone(&holder, "its bus name lost its owner");
+            }
+        }
+    }
+
+    /// Takes `holder` off every camera it held on, in place and in the file, a camera muting where none is left.
+    fn holder_gone(&mut self, holder: &str, because: &str) {
+        self.holders.remove(holder);
+        let mut changed = false;
+        for index in 0..self.endpoints.len() {
+            let place = self.endpoints[index].place;
+            let Some(entry) = self.config.endpoints.get_mut(place) else {
+                continue;
+            };
+            let holds = entry.streams.iter().any(|stream| {
+                stream.capture_device().is_some()
+                    && stream.unmuted_by.iter().any(|held| held == holder)
+            });
+            if !holds {
+                continue;
+            }
+            entry.set_video_unmuted(Some(holder), false);
+            let wanted = entry.stream_configs();
+            let instance = entry.instance_at(place);
+            let endpoint = &mut self.endpoints[index];
+            log(format!(
+                "{}: {holder} no longer holds its camera on, as {because}",
+                endpoint.config.name
+            ));
+            endpoint.set_camera_settings(&wanted);
+            endpoint.set_muted(&wanted, Some(&format!("as {holder} is gone")));
+            self.write_back(|file| {
+                if let Some(entry) = file.entity_mut(instance) {
+                    entry.set_video_unmuted(Some(holder), false);
+                }
+            });
+            changed = true;
+        }
+        if changed {
+            self.update_captures();
+        }
+    }
+
+    /// Lists the computer's cameras again where they changed, keeps the H.264 profiles sending found, and probes one camera's once where nothing has.
+    fn watch_cameras(&mut self) {
+        let listed = crate::v4l2::by_id();
+        if !listed
+            .iter()
+            .eq(self.local_cameras.iter().map(|seen| &seen.path))
+        {
+            self.local_cameras = listed
+                .into_iter()
+                .map(|path| {
+                    let camera = crate::v4l2::describe(&path).unwrap_or(crate::v4l2::Camera {
+                        card: String::new(),
+                        bus: String::new(),
+                        modes: Vec::new(),
+                    });
+                    let identity = crate::v4l2::identity(&path)
+                        .unwrap_or_else(|| format!("{}:{}", camera.card, path.display()));
+                    LocalCameraSeen {
+                        path,
+                        camera,
+                        identity,
+                    }
+                })
+                .collect();
+        }
+        let Some(file) = crate::capture::Probes::path() else {
+            return;
+        };
+        self.probes = crate::capture::Probes::read(&file);
+        let sending: Vec<(PathBuf, Option<[u8; 3]>)> = self
+            .endpoints
+            .iter()
+            .flat_map(|endpoint| &endpoint.outputs)
+            .filter_map(|output| {
+                let capture = output.capture.as_ref()?;
+                Some((capture.device.clone(), output.capture_shared.profile()))
+            })
+            .collect();
+        for (device, said) in &sending {
+            let Some(said) = said else {
+                continue;
+            };
+            let Some(seen) = self.local_cameras.iter().find(|seen| &seen.path == device) else {
+                continue;
+            };
+            let Some(mode) = crate::capture::h264_mode(&seen.camera.modes) else {
+                continue;
+            };
+            if self.probes.find(&seen.identity, mode).is_none() {
+                let probed = probed(&seen.identity, mode, *said);
+                if crate::capture::Probes::add(&file, probed).is_ok() {
+                    log(format!(
+                        "{}: H.264 {}, as sent",
+                        device.display(),
+                        crate::capture::profile_name(*said)
+                    ));
+                }
+            }
+        }
+        if self
+            .probing
+            .as_ref()
+            .is_some_and(|probing| !probing.is_finished())
+        {
+            return;
+        }
+        self.probing = None;
+        for seen in &self.local_cameras {
+            let Some(mode) = crate::capture::h264_mode(&seen.camera.modes) else {
+                continue;
+            };
+            if self.probes.find(&seen.identity, mode).is_some()
+                || sending.iter().any(|(device, _)| device == &seen.path)
+                || !self
+                    .probes_tried
+                    .insert(format!("{} {mode}", seen.identity))
+            {
+                continue;
+            }
+            let (path, identity, file) = (seen.path.clone(), seen.identity.clone(), file.clone());
+            log(format!("{}: probing its H.264, {mode}", path.display()));
+            let spawned = std::thread::Builder::new()
+                .name("camera-probe".into())
+                .spawn(move || match crate::capture::probe(&path, mode) {
+                    Ok(Some(said)) => {
+                        let name = crate::capture::profile_name(said);
+                        match crate::capture::Probes::add(&file, probed(&identity, mode, said)) {
+                            Ok(()) => log(format!("{}: H.264 {name}, kept", path.display())),
+                            Err(error) => log(format!(
+                                "{}: H.264 {name}, not kept: {error}",
+                                path.display()
+                            )),
+                        }
+                    }
+                    Ok(None) => log(format!("{}: its H.264 gave no SPS", path.display())),
+                    Err(error) => log(format!(
+                        "{}: can't probe its H.264: {error}",
+                        path.display()
+                    )),
+                });
+            self.probing = spawned.ok();
+            break;
+        }
+    }
+
+    /// The computer's cameras, for the status.
+    fn local_camera_statuses(&self) -> Vec<crate::status::LocalCamera> {
+        self.local_cameras
+            .iter()
+            .map(|seen| {
+                let modes = &seen.camera.modes;
+                let said = crate::capture::h264_mode(modes)
+                    .and_then(|mode| self.probes.find(&seen.identity, mode))
+                    .map(crate::capture::Probed::said);
+                let in_use = self.endpoints.iter().any(|endpoint| {
+                    endpoint.outputs.iter().any(|output| {
+                        output
+                            .capture
+                            .as_ref()
+                            .is_some_and(|capture| capture.device == seen.path)
+                    })
+                });
+                crate::status::LocalCamera {
+                    device: seen.path.display().to_string(),
+                    card: seen.camera.card.clone(),
+                    formats: crate::capture::offers(modes)
+                        .iter()
+                        .map(|format| format!("{:#018x}", format.0))
+                        .collect(),
+                    modes: modes.iter().map(ToString::to_string).collect(),
+                    encoded_only: !modes.iter().any(|mode| {
+                        matches!(
+                            mode.pixel_format,
+                            crate::v4l2::MJPEG | crate::v4l2::JPEG | crate::v4l2::H264
+                        )
+                    }),
+                    in_use,
+                    h264_profile: said.map(crate::capture::profile_name),
+                    h264_profile_idc: said.map(|said| said[0]),
+                    h264_constraints: said.map(|said| said[1]),
+                    h264_level_idc: said.map(|said| said[2]),
+                    h264_call_ready: said.map(crate::capture::call_ready),
+                }
+            })
+            .collect()
+    }
+
     /// Changes the configuration file under its edit lock, as an app
     /// does, into what the file holds then.
     fn write_back(&self, change: impl FnOnce(&mut Config)) {
@@ -3793,6 +4202,7 @@ impl Runtime {
                 })
                 .collect(),
             cameras: self.camera_statuses(),
+            local_cameras: self.local_camera_statuses(),
         };
         let _ = crate::store::save(&path, &status);
     }
@@ -5141,6 +5551,14 @@ impl Runtime {
                 0
             };
             output.app_failed = failed;
+            if self.endpoints[out.0]
+                .out_config(out.1)
+                .capture_device()
+                .is_some()
+            {
+                self.update_capture(out);
+                return;
+            }
             if sending && !was {
                 log(format!("{name}: a listener is ready; its app sends"));
                 self.wake_app(Waking::Output(out));
@@ -7702,6 +8120,14 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
                 playout_ns,
                 capture_lag_ns: capture.map(|(lag, _)| lag),
                 capture_stamped_ns: capture.map(|(_, stamped)| stamped),
+                capture: output.and_then(|at| capture_status(stream, &endpoint.outputs[at])),
+                capture_error: output.and_then(|at| {
+                    stream
+                        .capture_device()
+                        .and(endpoint.outputs[at].capture_shared.error())
+                }),
+                unmuted_by: stream.unmuted_by.clone(),
+                video_lag_ns: stream.video_lag_ns,
                 call: stream.call,
                 muted: stream.muted && stream.direction == Direction::Out,
                 direction: stream.direction,
@@ -7723,6 +8149,34 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             }
         })
         .collect()
+}
+
+/// How a video output sending a camera goes.
+fn capture_status(
+    stream: &StreamConfig,
+    output: &OutputState,
+) -> Option<crate::status::CaptureStatus> {
+    let device = stream.capture_device()?;
+    let shared = &output.capture_shared;
+    Some(crate::status::CaptureStatus {
+        device: device.into(),
+        state: shared.state().into(),
+        mode: shared.mode(),
+        encoded: shared.encoded(),
+        pictures: shared.pictures(),
+        dropped: shared.dropped(),
+    })
+}
+
+/// What a probe of `camera`'s H.264 `mode` found.
+fn probed(camera: &str, mode: crate::v4l2::Mode, said: [u8; 3]) -> crate::capture::Probed {
+    crate::capture::Probed {
+        camera: camera.into(),
+        mode: mode.to_string(),
+        profile_idc: said[0],
+        constraints: said[1],
+        level_idc: said[2],
+    }
 }
 
 /// A video output's stream as the daemon advertises it, for the app that
@@ -8859,6 +9313,59 @@ mod tests {
         assert_eq!(config.streams.last().unwrap().video_interval_frames(), 4);
         assert!(config.set_video_output(None));
         assert!(!config.streams.iter().any(StreamConfig::is_video_output));
+    }
+
+    /// A video output sending a camera offers 1280x720 MJPEG in 4:2:0 where the camera isn't there to say more, is off until a listener is ready, and takes holders and lag in place.
+    #[test]
+    fn a_camera_output_offers_720p_mjpeg() {
+        let camera = "/dev/v4l/by-id/usb-none-video-index0";
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(config.set_video_capture(Some(camera)));
+        assert!(config.set_video_unmuted(Some("dbus:run.foon"), true));
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let mut device = Endpoint::new(
+            config.clone(),
+            0x70,
+            mac,
+            "enp2s0",
+            ClockIdentity(1),
+            (0, 0),
+        );
+        let mjpeg = avb_stream::cvf::mjpeg_format(1, 1280, 720);
+        let at = device
+            .entity
+            .model()
+            .outputs
+            .iter()
+            .position(|stream| stream.name == "Video")
+            .expect("a video output");
+        let video = &device.entity.model().outputs[at];
+        assert_eq!(
+            (video.formats.as_slice(), video.current_format),
+            ([mjpeg].as_slice(), mjpeg)
+        );
+        let index = u16::try_from(at).unwrap();
+        let stream = device.out_config(index).clone();
+        assert!(!stream.muted);
+        let status = capture_status(&stream, &device.outputs[at]).expect("a camera's status");
+        assert_eq!(
+            (status.device.as_str(), status.state.as_str()),
+            (camera, "off")
+        );
+        assert_eq!((status.pictures, status.dropped), (0, 0));
+        config.set_video_lag(Some(Duration::from_millis(20)));
+        config.set_video_unmuted(Some("dbus:run.foon"), false);
+        let wanted = config.stream_configs();
+        device.set_camera_settings(&wanted);
+        device.set_muted(&wanted, None);
+        let held = device.out_config(index);
+        assert_eq!(held.video_lag_ns, Some(20_000_000));
+        assert!(held.unmuted_by.is_empty() && held.muted);
+        assert_eq!(
+            capture_status(device.out_config(0), &device.outputs[0]),
+            None,
+            "Playback"
+        );
     }
 
     /// A stream added to an entity leaves the others running as before,

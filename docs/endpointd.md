@@ -733,9 +733,90 @@ wake = "dbus:run.plaa"                                    # the app that sends i
   `video-output`.
 - **What the daemon does and doesn't:** it answers controllers for the
   output, its formats, stream info and max transit time, and wakes the
-  output's `wake` as the first listener gets ready. It sends no frames,
-  so its counters for the output count none.
+  output's `wake` as the first listener gets ready. It sends no frames
+  for an app's output, so its counters for the output count none. An
+  output with a `capture` is different: the daemon sends its camera (see
+  below).
 - **Not in AVB Lite:** a port running AVB Lite leaves the output idle.
+
+### Sending a camera
+
+The daemon can send a V4L2 camera from a video output itself, so a call
+app such as foon needs no sender of its own (the user, 2026-12-11,
+"endpointd now"). Off by default.
+
+```toml
+[[endpoint.stream]]
+direction = "out"
+name = "Video"
+channels = 0
+video = true
+capture = "/dev/v4l/by-id/usb-Anker_PowerConf_C200_Anker_PowerConf_C200_ACNV9P1D43346732-video-index0"
+muted = true                      # until an app turns it on
+unmuted_by = ["dbus:run.foon"]    # the apps holding it on, or "always"
+video_lag_ns = 12000000           # pictures due this much later; none when left out
+```
+
+- **Setting it:** `EndpointConfig::set_video_capture(Some(device))`
+  names the camera by its /dev/v4l/by-id path. It adds the video output
+  where there's none and starts it muted. Naming the same camera again
+  changes nothing, and `None` takes the camera away.
+- **Turning it on:** `set_video_unmuted(Some("dbus:<name>"), true)` adds
+  an app to `unmuted_by`, and `false` takes it off. The camera stays on
+  while any app holds it and mutes when none is left.
+  `set_video_unmuted(None, true)` keeps it on with no app ("always"),
+  and `(None, false)` turns it off for every app. A file saying
+  `muted = false` with no list stays on too.
+- **Apps that go:** the daemon watches the session bus for each app
+  holding a camera on. It drops an app as soon as its bus name loses its
+  owner, or after two checks 2 s apart find no owner, taking it off
+  `unmuted_by` in place and in the file.
+- **Formats:** 1280x720 MJPEG in 4:2:0 (RFC 2435's type 1) first, which
+  every call endpoint takes, then H.264 where the camera has it, at its
+  largest size up to 1920x1080. `formats` limits these to the ones it
+  lists. A camera that isn't plugged in when the entity starts offers the
+  MJPEG alone.
+- **The pictures:** the camera opens while a listener is ready and the
+  output is unmuted, and closes otherwise; the Talker Advertise stays
+  declared throughout. H.264 goes as the camera codes it, starting at a
+  key picture, with the SPS and PPS ahead of each key picture. The
+  camera's own 1280x720 MJPEG goes as it is where its pictures are type 1
+  with JPEG's suggested Huffman tables. Otherwise the daemon codes each
+  picture from the camera's raw YUYV, or by decoding its MJPEG, scaled to
+  fit 1280x720 with black bars where the shape differs. The quality of
+  coded pictures follows what the reservation carries.
+- **Timing:** each picture is due at its V4L2 capture time plus the max
+  transit time (50 ms) plus `video_lag_ns`, which `set_video_lag` sets in
+  place, as a call app does for lip sync.
+- **What doesn't fit:** a picture that needs more frames than the
+  reservation carries in a picture's time, or that comes while the last
+  is still going, is left out and counted. After one, H.264 waits for the
+  next key picture.
+- **No wake:** an output sending a camera wakes no app.
+- **The status:** the stream has `capture` (`device`, `state` "off",
+  "idle" or "sending", `mode`, `encoded`, `pictures`, `dropped`),
+  `capture_error` where the camera can't be sent, `unmuted_by` and
+  `video_lag_ns`. `[[local_camera]]` lists the computer's cameras:
+  `device`, `card`, the `formats` an output sending it offers, `modes`,
+  `encoded_only` and `in_use`, and once known its H.264's
+  `h264_profile` (such as "Constrained Baseline 4.0"),
+  `h264_profile_idc`, `h264_constraints`, `h264_level_idc` and
+  `h264_call_ready` (Constrained Baseline at level 4.0 or lower, as calls
+  need). `features` lists `video-capture`.
+- **H.264 profiles:** only a camera's SPS says its profile and level, so
+  the first time the daemon sees a camera it streams the camera's H.264
+  for up to 2 s (the user, 2026-12-11, "Yes, probe once"), never while
+  sending it. The answer goes in ~/.local/state/avb-endpointd/cameras.toml,
+  which the user's daemons share, keyed by the camera's USB vendor,
+  product, serial and firmware and the mode probed. Another camera, new
+  firmware or another mode is probed again. A failed probe is tried once
+  more at the next start, and sending H.264 fills in what a probe
+  missed.
+- **plaa's Send a camera:** a video output still offering an app's
+  formats with no camera, as plaa's Send a camera left it, becomes a
+  `capture` of the camera plaa.toml's `camera` names, or else of the only
+  camera here, muted with no app holding it (the user, 2026-12-11,
+  "Start muted").
 
 ## Waking an app
 

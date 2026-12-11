@@ -236,6 +236,69 @@ impl AppWatch {
     }
 }
 
+/// Names that lost their owner, as the session bus's monitor said, until taken.
+static NAMES_GONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static MONITORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the session bus's monitor of names changing owner, where it isn't running.
+pub fn monitor_owners() {
+    if MONITORING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("bus-monitor".into())
+        .spawn(|| {
+            let child = Command::new("busctl")
+                .args([
+                    "--user",
+                    "monitor",
+                    "--json=short",
+                    "--match",
+                    "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(mut child) = child {
+                if let Some(out) = child.stdout.take() {
+                    use std::io::BufRead;
+                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        if let Some(name) = owner_lost(&line)
+                            && let Ok(mut names) = NAMES_GONE.lock()
+                        {
+                            names.push(name);
+                        }
+                    }
+                }
+                let _ = child.wait();
+            }
+            MONITORING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        MONITORING.store(false, Ordering::Release);
+    }
+}
+
+/// The names that lost their owner since last taken.
+pub fn names_gone() -> Vec<String> {
+    NAMES_GONE
+        .lock()
+        .map(|mut names| std::mem::take(&mut *names))
+        .unwrap_or_default()
+}
+
+/// The well-known name a NameOwnerChanged signal says lost its owner, from busctl's JSON of it.
+fn owner_lost(line: &str) -> Option<String> {
+    if !line.contains("\"NameOwnerChanged\"") {
+        return None;
+    }
+    let data = &line[line.find("\"data\":[")? + 8..];
+    let mut strings = data.split('"').skip(1).step_by(2);
+    let (name, _, new) = (strings.next()?, strings.next()?, strings.next()?);
+    (new.is_empty() && !name.starts_with(':')).then(|| name.to_owned())
+}
+
 /// What `child` wrote, trimmed, where it ended well within `longest`;
 /// ended where it runs longer.
 fn output_within(mut child: std::process::Child, longest: Duration) -> Option<String> {
@@ -446,6 +509,18 @@ mod tests {
         ] {
             assert_eq!(Wake::parse(bad), None, "{bad}");
         }
+    }
+
+    /// busctl's JSON of a name losing its owner says it; one gaining one, or a unique name, doesn't.
+    #[test]
+    fn the_monitor_reads_names_losing_their_owner() {
+        let lost = r#"{"type":"signal","member":"NameOwnerChanged","payload":{"type":"sss","data":["run.foon",":1.42",""]}}"#;
+        assert_eq!(owner_lost(lost).as_deref(), Some("run.foon"));
+        let gained = r#"{"type":"signal","member":"NameOwnerChanged","payload":{"type":"sss","data":["run.foon","",":1.43"]}}"#;
+        assert_eq!(owner_lost(gained), None);
+        let unique = r#"{"type":"signal","member":"NameOwnerChanged","payload":{"type":"sss","data":[":1.42",":1.42",""]}}"#;
+        assert_eq!(owner_lost(unique), None);
+        assert_eq!(owner_lost(r#"{"member":"NameAcquired"}"#), None);
     }
 
     #[test]

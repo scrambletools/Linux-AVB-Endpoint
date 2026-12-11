@@ -370,7 +370,19 @@ pub struct StreamConfig {
     /// own choice when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub least_delay: Option<u64>,
+    /// For a video output, the V4L2 camera the daemon sends; its app sends where none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<String>,
+    /// For a video output sending a camera, the apps that turned it on, or "always".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmuted_by: Vec<String>,
+    /// For a video output sending a camera, how much later its pictures are due, in ns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_lag_ns: Option<u64>,
 }
+
+/// What [`EndpointConfig::set_video_unmuted`] keeps a camera on for when no app holds it.
+pub const ALWAYS: &str = "always";
 
 fn is_true(value: &bool) -> bool {
     *value
@@ -408,6 +420,9 @@ impl StreamConfig {
             call: false,
             muted: false,
             least_delay: None,
+            capture: None,
+            unmuted_by: Vec::new(),
+            video_lag_ns: None,
         }
     }
 
@@ -482,6 +497,11 @@ impl StreamConfig {
     /// Whether it is a video output, whose pictures an app sends.
     pub fn is_video_output(&self) -> bool {
         self.video && self.direction == Direction::Out
+    }
+
+    /// The camera the daemon sends from it, where it is a video output naming one.
+    pub fn capture_device(&self) -> Option<&str> {
+        self.capture.as_deref().filter(|_| self.is_video_output())
     }
 
     /// The formats a video output's `formats` lists, as written: those
@@ -992,6 +1012,90 @@ impl EndpointConfig {
             }
         }
         changed
+    }
+
+    /// Has its video output send `device`'s camera, muted, adding the output; whether it changed.
+    pub fn set_video_capture(&mut self, device: Option<&str>) -> bool {
+        let Some(device) = device else {
+            let Some(stream) = self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.is_video_output() && stream.capture.is_some())
+            else {
+                return false;
+            };
+            stream.capture = None;
+            stream.unmuted_by.clear();
+            stream.muted = false;
+            stream.video_lag_ns = None;
+            return true;
+        };
+        if !self.streams.iter().any(StreamConfig::is_video_output) {
+            self.streams.push(StreamConfig::video_output("Video", &[]));
+        }
+        let Some(stream) = self
+            .streams
+            .iter_mut()
+            .find(|stream| stream.is_video_output())
+        else {
+            return false;
+        };
+        if stream.capture.as_deref() == Some(device) {
+            return false;
+        }
+        stream.capture = Some(device.into());
+        stream.formats.clear();
+        stream.format = None;
+        stream.muted = true;
+        stream.unmuted_by.clear();
+        true
+    }
+
+    /// Turns its camera on or off for app `by` ("dbus:<name>"), or always with `None`.
+    pub fn set_video_unmuted(&mut self, by: Option<&str>, unmuted: bool) -> bool {
+        let Some(stream) = self
+            .streams
+            .iter_mut()
+            .find(|stream| stream.is_video_output())
+        else {
+            return false;
+        };
+        let before = (stream.muted, stream.unmuted_by.clone());
+        let by = by.unwrap_or(ALWAYS);
+        match (by, unmuted) {
+            (ALWAYS, false) => stream.unmuted_by.clear(),
+            (_, true) if !stream.unmuted_by.iter().any(|held| held == by) => {
+                stream.unmuted_by.push(by.into());
+            }
+            (_, true) => {}
+            (_, false) => stream.unmuted_by.retain(|held| held != by),
+        }
+        stream.muted = stream.unmuted_by.is_empty();
+        (stream.muted, &stream.unmuted_by) != (before.0, &before.1)
+    }
+
+    /// Has its camera's pictures due `lag` later than captured and carried, in place.
+    pub fn set_video_lag(&mut self, lag: Option<std::time::Duration>) -> bool {
+        let lag = lag
+            .filter(|lag| !lag.is_zero())
+            .map(|lag| u64::try_from(lag.as_nanos()).unwrap_or(u64::MAX));
+        let Some(stream) = self
+            .streams
+            .iter_mut()
+            .find(|stream| stream.is_video_output())
+        else {
+            return false;
+        };
+        let changed = stream.video_lag_ns != lag;
+        stream.video_lag_ns = lag;
+        changed
+    }
+
+    /// Whether its video output has formats an app offered to send, and no camera.
+    pub fn has_video_offer(&self) -> bool {
+        self.streams.iter().any(|stream| {
+            stream.is_video_output() && stream.capture.is_none() && !stream.formats.is_empty()
+        })
     }
 
     /// Gives the entity a video input, "Video", after its streams, where it
@@ -1678,6 +1782,57 @@ mod tests {
         assert!(defaults.streams.is_empty());
         defaults.keep_controller_settings(&kept, true);
         assert_eq!(defaults.streams, kept);
+    }
+
+    /// A camera is set once, starts muted, and stays on while any app holds it.
+    #[test]
+    fn a_camera_is_on_while_an_app_holds_it() {
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        let offer = [StreamFormat(0x0302_0100_0000_0000)];
+        assert!(entity.set_video_output(Some(&offer)));
+        assert!(entity.has_video_offer());
+        let camera = "/dev/v4l/by-id/usb-Anker_PowerConf_C200-video-index0";
+        assert!(entity.set_video_capture(Some(camera)));
+        assert!(!entity.has_video_offer());
+        let video = |entity: &EndpointConfig| -> StreamConfig {
+            entity
+                .streams
+                .iter()
+                .find(|stream| stream.is_video_output())
+                .cloned()
+                .expect("a video output")
+        };
+        let output = video(&entity);
+        assert_eq!(output.capture_device(), Some(camera));
+        assert!(output.muted && output.formats.is_empty());
+        assert!(entity.set_video_unmuted(Some("dbus:run.foon"), true));
+        assert!(!entity.set_video_capture(Some(camera)), "set already");
+        assert!(!video(&entity).muted, "setting it again keeps it on");
+        assert!(entity.set_video_unmuted(Some("dbus:run.plaa"), true));
+        assert!(!entity.set_video_unmuted(Some("dbus:run.plaa"), true));
+        assert!(entity.set_video_unmuted(Some("dbus:run.foon"), false));
+        assert!(!video(&entity).muted, "plaa still holds it");
+        assert!(entity.set_video_unmuted(Some("dbus:run.plaa"), false));
+        assert!(video(&entity).muted);
+        assert!(entity.set_video_unmuted(None, true));
+        assert_eq!(video(&entity).unmuted_by, [ALWAYS]);
+        assert!(entity.set_video_unmuted(Some("dbus:run.foon"), true));
+        assert!(entity.set_video_unmuted(Some("dbus:run.foon"), false));
+        assert!(!video(&entity).muted, "always on");
+        assert!(entity.set_video_lag(Some(std::time::Duration::from_millis(12))));
+        assert!(!entity.set_video_lag(Some(std::time::Duration::from_millis(12))));
+        assert_eq!(video(&entity).video_lag_ns, Some(12_000_000));
+        let text = toml::to_string(&entity).expect("writes");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity, "{text}");
+        assert!(entity.set_video_unmuted(None, false));
+        assert!(video(&entity).muted && video(&entity).unmuted_by.is_empty());
+        assert!(entity.set_video_capture(None));
+        assert!(!entity.set_video_capture(None));
+        assert_eq!(video(&entity).capture_device(), None);
+        let mut bare = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        assert!(bare.set_video_capture(Some(camera)), "adds a video output");
+        assert_eq!(video(&bare).name, "Video");
     }
 
     /// triib 1.0's talkers and listeners read as entities of their one

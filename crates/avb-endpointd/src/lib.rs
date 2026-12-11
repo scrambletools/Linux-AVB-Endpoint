@@ -30,11 +30,15 @@ pub mod store;
 pub mod unit;
 
 #[cfg(feature = "daemon")]
+mod capture;
+#[cfg(feature = "daemon")]
 pub mod discovery;
 #[cfg(feature = "daemon")]
 pub mod gptp;
 #[cfg(feature = "daemon")]
 pub mod lite;
+#[cfg(feature = "daemon")]
+mod mjpeg;
 #[cfg(feature = "daemon")]
 pub mod port;
 #[cfg(feature = "daemon")]
@@ -47,6 +51,8 @@ pub mod runtime;
 pub mod sharing;
 #[cfg(feature = "daemon")]
 pub mod signal;
+#[cfg(feature = "daemon")]
+mod v4l2;
 #[cfg(feature = "daemon")]
 mod video;
 #[cfg(feature = "daemon")]

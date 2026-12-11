@@ -12,6 +12,21 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   controller, talker, video and call sound that plaa and foon build on.
   It takes the avb crates and avb-endpointd from this workspace.
 
+### Video
+
+- Sending a camera: `capture = "/dev/v4l/by-id/..."` on a video output
+  has the daemon send that V4L2 camera itself, so a call app needs no
+  sender of its own. It offers 1280x720 MJPEG in 4:2:0 first, coded here
+  where the camera's own pictures can't go as they are, then the
+  camera's H.264. The camera is on while an app in `unmuted_by` holds it,
+  and mutes as the last one leaves the session bus. `video_lag_ns` delays
+  its pictures for lip sync. The status gains the stream's `capture` and
+  `[[local_camera]]`, with each camera's H.264 profile and level, which
+  the daemon probes once per camera and keeps in
+  ~/.local/state/avb-endpointd/cameras.toml.
+- A video output plaa's Send a camera left offering its formats sends
+  plaa's camera instead, muted.
+
 ### Changes
 
 - `new_stream_id_on_change` is on by default. A talker whose
@@ -55,6 +70,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   that takes calls, a video input or output waits 2 s before it wakes its
   app, and wakes nothing if the Call input is bound and listening by
   then, whichever the call bound first.
+
+### Dependencies
+
+- zune-jpeg 0.5 (MIT, Apache-2.0 or Zlib) decodes a camera's MJPEG where
+  the daemon codes it again.
 
 ## [0.5.0] (2026-12-08)
 
