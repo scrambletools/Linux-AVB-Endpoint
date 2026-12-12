@@ -110,6 +110,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
   dropped a camera output's `capture` and `unmuted_by` this way. Each of
   them is now written back as it was read, by apps built on this
   version and later.
+- On Linux, each open Call or Mic output kept about 80% of a core busy
+  under PipeWire: its capture asked for 5 ms chunks, which PipeWire cut
+  into periods its cycles never filled whole, so it polled again and
+  again. avb-stream 0.6.1 asks for 384 frames at a time, and a call at
+  the desk took the daemon under 10% of a core.
 
 ### Dependencies
 

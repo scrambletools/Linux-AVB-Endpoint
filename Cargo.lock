@@ -137,9 +137,9 @@ dependencies = [
 
 [[package]]
 name = "avb-stream"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7e30bb1f080566a38a43f787834e18c69be7a33fb8ee8b5d42a013c83ab6e71"
+checksum = "21c2251d504f77db0a7514861210562142f10a32df3fbf7e15fd745b9715442e"
 dependencies = [
  "atdecc",
  "avb-mrp",
@@ -182,7 +182,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex 2.0.1",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]

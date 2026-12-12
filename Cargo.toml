@@ -16,7 +16,7 @@ readme = "README.md"
 atdecc = { version = "0.3.1", default-features = false }
 avb-mrp = { version = "0.1.8", default-features = false }
 avb-net = { version = "0.1.7", default-features = false }
-avb-stream = "0.6.0"
+avb-stream = "0.6.1"
 avb-pipewire = { path = "crates/avb-pipewire", version = "0.4.0" }
 avb-endpointd = { path = "crates/avb-endpointd", version = "0.5.0" }
 # In its own repository, scrambletools/gptp.
