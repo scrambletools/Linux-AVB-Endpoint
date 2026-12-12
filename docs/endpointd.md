@@ -300,8 +300,8 @@ A top-level setting a version doesn't know, as a newer version's, is
 written back as it was by every edit from main after 0.3.5 on. 0.3.5 and
 earlier drop it: triib's 0.3.4 CLI dropped 0.3.5's
 `new_stream_id_on_change` this way. An entity's, its call's and a
-stream's settings a version doesn't know are kept the same way from main
-after 0.5.0 on. Earlier versions drop them: plaa 0.7.1, built on
+stream's settings a version doesn't know are kept the same way from
+0.6.0 on. Earlier versions drop them: plaa 0.7.1, built on
 avb-endpointd 0.4.1, dropped a camera output's `capture` and
 `unmuted_by` this way.
 
@@ -1508,7 +1508,7 @@ count, such as a 6-channel amp input, connects as it is set (the user,
     dropped most of them. With `new_stream_id_on_change` a talker moves
     to its next stream ID whenever its frame size, frames each interval
     or class change, smaller as well as larger. It is on by default from
-    the release after 0.5.0; 0.3.5 to 0.5.0 had it off unless the file
+    0.6.0; 0.3.5 to 0.5.0 had it off unless the file
     said `true`. `new_stream_id_on_change = false` in the file has a
     talker move only when its stream grows.
   - **A new stream in another's place:** a stream's ID follows its

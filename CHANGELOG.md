@@ -4,13 +4,19 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
-## Unreleased
+## [0.6.0] (2026-12-12)
+
+The daemon can now send a camera and share a microphone itself, and
+apps can make their own entity and see the network. One default
+changes: `new_stream_id_on_change` is on.
 
 ### Crates
 
 - avb-media 0.7.1 moves here from plaa, where it was plaa-avb: the Milan
   controller, talker, video and call sound that plaa and foon build on.
   It takes the avb crates and avb-endpointd from this workspace.
+- avb-pipewire 0.4.1 lists the microphones PipeWire has, for the Mic
+  output.
 
 ### Video
 
@@ -120,6 +126,8 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 - zune-jpeg 0.5 (MIT, Apache-2.0 or Zlib) decodes a camera's MJPEG where
   the daemon codes it again.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.5.0...avb-endpointd-v0.6.0
 
 ## [0.5.0] (2026-12-08)
 
