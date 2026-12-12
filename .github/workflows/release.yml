@@ -65,6 +65,9 @@ jobs:
           printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s\nComponents: main universe\nArchitectures: %s\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
             "$VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security" "$DEB" |
             sudo tee /etc/apt/sources.list.d/ports.sources >/dev/null
+          # Ubuntu's riscv64 build of gcc-14 14.2.0-4ubuntu2~24.04.2 failed, so both architectures stay on ~24.04.1.
+          printf 'Package: src:gcc-14:any\nPin: version 14.2.0-4ubuntu2~24.04.1\nPin-Priority: 1001\n' |
+            sudo tee /etc/apt/preferences.d/gcc-14 >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends "crossbuild-essential-$DEB" \
             "libasound2-dev:$DEB" "libpipewire-0.3-dev:$DEB" libclang-dev qemu-user-static
