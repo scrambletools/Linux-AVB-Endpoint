@@ -4,6 +4,23 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## Unreleased
+
+### Fixes
+
+- A controller probing an output, or asking for its state, was told the
+  stream was on VLAN 0, though the daemon declares it on VLAN 2. Those
+  answers and the stream info now give 2 (AVB Core CORE-20).
+- An MRPDU holding an invalid event octet (216 or more) was read on past
+  it, so a declaration after it, such as a Listener Ready, still
+  counted. The MRPDU now ends at that octet and keeps only the values
+  before it (AVB Core CORE-11).
+
+### Dependencies
+
+- atdecc 0.5.0, avb-mrp 0.2.0 and avb-stream 0.7.0, for the two fixes
+  above.
+
 ## [0.6.0] (2026-12-12)
 
 The daemon can now send a camera and share a microphone itself, and
