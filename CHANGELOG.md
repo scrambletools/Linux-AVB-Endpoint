@@ -4,7 +4,9 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
-## Unreleased
+## [0.7.0] (2026-12-15)
+
+The daemon is 0.6.0's with two protocol fixes from the avb crates.
 
 ### Fixes
 
@@ -20,6 +22,11 @@ its GitHub release's notes. Releases before 0.4.1 are on the
 
 - atdecc 0.5.0, avb-mrp 0.2.0 and avb-stream 0.7.0, for the two fixes
   above.
+- avb-endpointd 0.7.0 and avb-pipewire 0.5.0: avb-endpointd's API uses
+  atdecc's types and avb-pipewire's uses avb-stream's, so apps that
+  build on them move to the new avb crates as well.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.6.0...avb-endpointd-v0.7.0
 
 ## [0.6.0] (2026-12-12)
 
