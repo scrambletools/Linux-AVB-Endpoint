@@ -1,12 +1,13 @@
-//! Video streams: the compressed video formats they offer, and how the
-//! daemon takes them.
+//! Video streams: the compressed and raw video formats they offer, and
+//! how the daemon takes them.
 //!
 //! The daemon reserves a bound video input's stream and counts its
 //! frames, for controllers' counters and the status. An app such as plaa
 //! takes the pictures off the port itself, as avb-stream's `cvf::receive`
-//! does. Where the input is a camera and its stream MJPEG, the daemon
-//! also passes each JPEG to a PipeWire camera, at the time it is due;
-//! where it has a `dump`, the daemon writes the pictures to a file.
+//! and `rvf::receive` do. Where the input is a camera and its stream MJPEG
+//! or raw video, the daemon also passes each JPEG, raw pictures coded so,
+//! to a PipeWire camera, at the time it is due; where it has a `dump`, the
+//! daemon writes the pictures to a file.
 //!
 //! A video output's stream the daemon advertises, in class B, and an app
 //! such as plaa sends its pictures, as the status says it is reserved.
@@ -22,16 +23,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atdecc::MacAddress;
+use atdecc::entity::{VideoCluster, VideoClusterFormat};
 use atdecc::stream_format::StreamFormat;
 use avb_net::stream::FrameReceiver;
 use avb_pipewire::VirtualCamera;
-use avb_stream::ListenerStats;
 use avb_stream::cvf::receive::Receiving;
 use avb_stream::cvf::{self, Codec, Coded, Counts as PictureCounts};
+use avb_stream::rvf;
+use avb_stream::{ListenerStats, MediaClock};
 
 use crate::mux::Container;
 use crate::mux::mkv::Mkv;
 use crate::mux::mp4::Mp4;
+use crate::raw::{self, AsJpeg};
 use crate::status::DumpStatus;
 
 /// A video output's max transit time when no controller set one: class
@@ -49,30 +53,34 @@ const DUMP_QUEUE: usize = 64;
 /// A dump's times are flushed to their file every this many pictures.
 const TIMES_FLUSH: u64 = 30;
 
-/// Whether a listener here reads `format`: H.264, or progressive MJPEG of
-/// a size, a multiple of eight up to 2040 as its format says it.
+/// Whether a listener here reads `format`: H.264, progressive MJPEG of
+/// a size, a multiple of eight up to 2040 as its format says it, or raw
+/// video of a size in 8-bit 4:2:2 or 4:2:0.
 pub fn readable(format: StreamFormat) -> bool {
-    cvf::video_format(format).is_some_and(|video| match video.codec {
-        Codec::H264 => true,
-        Codec::Mjpeg => video.progressive && video.size.is_some(),
-    })
+    raw::readable(format)
+        || cvf::video_format(format).is_some_and(|video| match video.codec {
+            Codec::H264 => true,
+            Codec::Mjpeg => video.progressive && video.size.is_some(),
+        })
 }
 
 /// A video output's formats from those its file lists, each once in
-/// their order, and those refused, which a listener here wouldn't read;
-/// H.264 alone where none is offered.
+/// their order, and those refused, which a listener here wouldn't read,
+/// or raw video an app here can't send; MJPEG at 720p alone where none is
+/// offered, as every talker offers it (Basic Video §2).
 pub fn output_formats(listed: &[StreamFormat]) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
     let mut offered = Vec::new();
     let mut refused = Vec::new();
     for &format in listed {
-        if !readable(format) {
+        let unsendable = rvf::raw_format(format).is_some() && !raw::sendable(format);
+        if !readable(format) || unsendable {
             refused.push(format);
         } else if !offered.contains(&format) {
             offered.push(format);
         }
     }
     if offered.is_empty() {
-        offered.push(cvf::h264_format());
+        offered.push(cvf::mjpeg_format(1, 1280, 720));
     }
     (offered, refused)
 }
@@ -94,9 +102,15 @@ pub fn mjpeg_size(format: StreamFormat) -> Option<(u32, u32)> {
         .flatten()
 }
 
-/// MJPEG's picture sizes a video input offers, in pixels: the common
-/// ones, and those Scramble's ESP camera sends.
-const SIZES: [(u32, u32); 7] = [
+/// The size of a raw video format's pictures, in pixels, where a listener here takes it.
+pub fn raw_size(format: StreamFormat) -> Option<(u32, u32)> {
+    raw::readable(format).then(|| raw::size(format)).flatten()
+}
+
+/// MJPEG's picture sizes a video input offers, in pixels: Basic Video's
+/// named ones, the common ones, and those Scramble's ESP camera sends.
+const SIZES: [(u32, u32); 8] = [
+    (320, 240),
     (640, 480),
     (800, 640),
     (800, 800),
@@ -113,9 +127,9 @@ const UNLOCKED_AFTER: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(100);
 
 /// The formats a video input offers: H.264, then progressive MJPEG at
-/// each size, 4:2:0 then 4:2:2. A controller binds it to a talker in
-/// the very format the talker sends, as a video stream suits a listener
-/// only in that.
+/// each size, 4:2:0 then 4:2:2, then Basic Video's raw video. A
+/// controller binds it to a talker in the very format the talker sends,
+/// as a video stream suits a listener only in that.
 pub fn formats() -> Vec<StreamFormat> {
     let mut formats = vec![cvf::h264_format()];
     for kind in [1, 0] {
@@ -125,7 +139,87 @@ pub fn formats() -> Vec<StreamFormat> {
                 .map(|&(width, height)| cvf::mjpeg_format(kind, width, height)),
         );
     }
+    formats.extend(raw::INPUT_SIZES.map(raw::format));
     formats
+}
+
+/// The sizes H.264 is sent at that a listener here takes, largest first (Basic Video §2).
+const H264_SIZES: [(u16, u16); 2] = [(1920, 1080), (1280, 720)];
+
+/// The frame rates a video input takes, its pictures shown as they're due whatever the rate; 30 preferred.
+const INPUT_RATES: [u32; 5] = [30, 24, 25, 50, 60];
+
+/// The VIDEO_CLUSTERs of a video stream offering `formats` that an app sends or a listener takes: MJPEG's sizes, H.264's named ones and raw video's, an output's at 30 a second. A raw picture shows whole as its last line is due, which an input's raw cluster states (BV-42).
+pub fn clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
+    let rates = if input {
+        INPUT_RATES.to_vec()
+    } else {
+        vec![CAMERA_RATE]
+    };
+    let mut clusters = Vec::new();
+    let sizes: Vec<(u16, u16)> = formats
+        .iter()
+        .filter_map(|format| mjpeg_size(*format))
+        .map(|(width, height)| (width as u16, height as u16))
+        .fold(Vec::new(), |mut sizes, size| {
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+            sizes
+        });
+    if !sizes.is_empty() {
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::MJPEG,
+            sizes,
+            rates.clone(),
+            0,
+        ));
+    }
+    if formats.contains(&cvf::h264_format()) {
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::H264,
+            H264_SIZES.to_vec(),
+            rates,
+            0,
+        ));
+    }
+    let raw: Vec<(u16, u16)> = formats
+        .iter()
+        .filter_map(|format| raw::size(*format))
+        .map(|(width, height)| (width as u16, height as u16))
+        .fold(Vec::new(), |mut sizes, size| {
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+            sizes
+        });
+    if let Some(tallest) = raw.iter().map(|(_, height)| *height).max() {
+        let rate = u32::from(raw::RATE);
+        let latency = if input {
+            raw::last_line_ns(tallest, rate)
+        } else {
+            0
+        };
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::RVF,
+            raw,
+            vec![rate],
+            latency,
+        ));
+    }
+    clusters
+}
+
+/// The most frames each class B interval Basic Video lets a video stream reserve (BV-13): 1 for a stream at 720p or smaller at up to 30 a second, or on a link under 1 Gb/s; 4 at 1 Gb/s; 8 at 2.5 Gb/s or faster. A link of unknown speed, 0, sets no limit of its own.
+pub fn most_interval_frames(link_mbps: u32, size: Option<(u32, u32)>, rate: u32) -> u16 {
+    let small = size.is_some_and(|(width, height)| width * height <= 1280 * 720) && rate <= 30;
+    match link_mbps {
+        _ if small => 1,
+        0 => u16::MAX,
+        1..1000 => 1,
+        1000..2500 => 4,
+        _ => 8,
+    }
 }
 
 /// A video stream's counters, as its thread keeps them.
@@ -159,21 +253,27 @@ impl Counting {
     /// Counts one Ethernet frame that came at `now`, where it is the
     /// stream's.
     fn frame(&mut self, now: Instant, frame: &[u8]) {
-        let Some(pdu) = cvf::avtpdu(frame).and_then(cvf::parse) else {
+        let Some(avtpdu) = cvf::avtpdu(frame) else {
             return;
         };
-        if pdu.stream_id != self.stream_id {
+        let Some((stream_id, sequence)) = cvf::parse(avtpdu)
+            .map(|pdu| (pdu.stream_id, pdu.sequence))
+            .or_else(|| rvf::parse(avtpdu).map(|pdu| (pdu.stream_id, pdu.sequence)))
+        else {
+            return;
+        };
+        if stream_id != self.stream_id {
             return;
         }
         let counts = &self.counts;
         counts.frames.fetch_add(1, Ordering::Relaxed);
         if self
             .sequence
-            .is_some_and(|last| pdu.sequence != last.wrapping_add(1))
+            .is_some_and(|last| sequence != last.wrapping_add(1))
         {
             counts.mismatches.fetch_add(1, Ordering::Relaxed);
         }
-        self.sequence = Some(pdu.sequence);
+        self.sequence = Some(sequence);
         self.last_frame = Some(now);
         if !counts.locked.swap(true, Ordering::Relaxed) {
             counts.locked_times.fetch_add(1, Ordering::Relaxed);
@@ -293,32 +393,100 @@ impl LockWatch {
     }
 }
 
+/// A stream's pictures taken off the port: compressed video as it comes, or raw video coded as JPEGs. It is held only to keep taking them; dropping it stops.
+#[allow(dead_code)]
+enum Taking {
+    Coded(Receiving),
+    Raw(AsJpeg),
+}
+
+/// Either kind's counts, read as compressed video's six: frames, lost, pictures, dropped, late and skipped.
+#[derive(Clone)]
+enum Tally {
+    Coded(Arc<PictureCounts>),
+    Raw(Arc<rvf::Counts>),
+}
+
+impl Tally {
+    fn read(&self) -> [u64; 6] {
+        match self {
+            Tally::Coded(counts) => counts.read(),
+            Tally::Raw(counts) => counts.read(),
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.read()[0]
+    }
+
+    /// As a listener's counters: frames received, frames lost by their sequence numbers, and pictures that came whole after they were due.
+    fn stats(&self, lock: &Lock) -> ListenerStats {
+        let [frames, lost, _, _, late, _] = self.read();
+        ListenerStats {
+            frames_received: frames,
+            sequence_mismatches: lost,
+            late,
+            media_locked: lock.locked_times.load(Ordering::Relaxed),
+            media_unlocked: lock.unlocked_times.load(Ordering::Relaxed),
+            locked: lock.locked.load(Ordering::Relaxed),
+            ..ListenerStats::default()
+        }
+    }
+}
+
+/// Takes the frames of `stream_id` sent to `destination` on `interface` in `format`, each picture to `sink`: raw video's coded as JPEGs.
+fn take(
+    interface: &str,
+    stream_id: u64,
+    destination: MacAddress,
+    format: StreamFormat,
+    sink: std::sync::mpsc::SyncSender<Coded>,
+) -> io::Result<(Taking, Tally)> {
+    let clock = MediaClock::gptpd(interface);
+    if let Some(raw) = rvf::raw_format(format) {
+        let taking = AsJpeg::start(interface, stream_id, destination, raw, sink, clock)?;
+        let tally = Tally::Raw(taking.counts().clone());
+        return Ok((Taking::Raw(taking), tally));
+    }
+    let counts = Arc::new(PictureCounts::default());
+    let receiving = Receiving::start_with_format(
+        interface,
+        stream_id,
+        destination,
+        format,
+        sink,
+        counts.clone(),
+        clock,
+    )?;
+    Ok((Taking::Coded(receiving), Tally::Coded(counts)))
+}
+
 /// A video input's MJPEG stream shown on a PipeWire camera: its frames
 /// put back together picture by picture, as avb-stream does for a
 /// player, and each JPEG shown when it is due. Dropping it stops both
 /// threads and removes the camera.
 pub struct CameraFeed {
-    receiving: Option<Receiving>,
-    counts: Arc<PictureCounts>,
+    receiving: Option<Taking>,
+    counts: Tally,
     lock: Arc<Lock>,
     forwarding: Option<JoinHandle<()>>,
 }
 
 impl CameraFeed {
-    /// Takes the MJPEG frames of `stream_id` sent to `destination` on
-    /// `interface`, and shows each picture on `camera`.
+    /// Takes the MJPEG or raw video frames of `stream_id` sent to
+    /// `destination` on `interface`, and shows each picture on `camera`.
     pub fn start(
         interface: &str,
         stream_id: u64,
         destination: MacAddress,
+        format: StreamFormat,
         camera: VirtualCamera,
     ) -> io::Result<Self> {
         // Two pictures waiting at most: a later one is skipped, and the
         // receiving waits for a key picture, which every JPEG is.
         let (sink, pictures) = sync_channel::<Coded>(2);
-        let counts = Arc::new(PictureCounts::default());
         let lock = Arc::new(Lock::default());
-        let receiving = Receiving::start(interface, stream_id, destination, sink, counts.clone())?;
+        let (receiving, counts) = take(interface, stream_id, destination, format, sink)?;
         let (counted, locking) = (counts.clone(), lock.clone());
         let forwarding = std::thread::Builder::new()
             .name("avb-camera".into())
@@ -339,8 +507,7 @@ impl CameraFeed {
                         // The receiving stopped.
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    let frames = counted.frames.load(Ordering::Relaxed);
-                    watch.watch(Instant::now(), frames, &locking);
+                    watch.watch(Instant::now(), counted.frames(), &locking);
                 }
             })?;
         Ok(Self {
@@ -355,16 +522,7 @@ impl CameraFeed {
     /// lost by their sequence numbers, pictures that came whole after
     /// they were due, and locked and unlocked as frames come and stop.
     pub fn stats(&self) -> ListenerStats {
-        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        ListenerStats {
-            frames_received: read(&self.counts.frames),
-            sequence_mismatches: read(&self.counts.lost),
-            late: read(&self.counts.late),
-            media_locked: read(&self.lock.locked_times),
-            media_unlocked: read(&self.lock.unlocked_times),
-            locked: self.lock.locked.load(Ordering::Relaxed),
-            ..ListenerStats::default()
-        }
+        self.counts.stats(&self.lock)
     }
 }
 
@@ -428,7 +586,7 @@ struct Dumping<C: Container, R: Write, T: Write> {
     /// The most octets of pictures its files take.
     limit: u64,
     written: Arc<Written>,
-    counts: Arc<PictureCounts>,
+    counts: Tally,
     /// Whether a key picture came, which the files start with.
     keyed: bool,
     /// When the first picture shows, from which the clip's times count.
@@ -444,7 +602,7 @@ impl<C: Container, R: Write, T: Write> Dumping<C, R, T> {
         raw: Option<R>,
         mut times: T,
         limit: u64,
-        counts: Arc<PictureCounts>,
+        counts: Tally,
         written: Arc<Written>,
     ) -> io::Result<Self> {
         writeln!(times, "{TIMES_HEADER}")?;
@@ -534,13 +692,14 @@ impl<C: Container, R: Write, T: Write> Dumping<C, R, T> {
 /// each with the time it shows: H.264 in a fragmented MP4 from its first
 /// key picture, MJPEG in Matroska. Beside it, a `.csv` of when each
 /// picture came, and where asked, the pictures as they came: an Annex B
-/// `.h264`, or the JPEGs one after another in a `.mjpeg`. The files are
+/// `.h264`, or the JPEGs one after another in a `.mjpeg`. Raw video is
+/// written as MJPEG, each picture coded as it comes. The files are
 /// made as the first key picture comes, by its codec, as the talker may
 /// send another format than the input's. Dropping it stops both threads
 /// and finishes the files.
 pub struct VideoDump {
-    receiving: Option<Receiving>,
-    counts: Arc<PictureCounts>,
+    receiving: Option<Taking>,
+    counts: Tally,
     lock: Arc<Lock>,
     written: Arc<Written>,
     file: Arc<std::sync::Mutex<Option<PathBuf>>>,
@@ -556,12 +715,13 @@ impl VideoDump {
     /// isn't there, named after the input, `name`, and the time; `raw`,
     /// the pictures as they came too; up to `limit` octets of pictures in
     /// all. Anyone may read the files. Its journal lines start with
-    /// `said`.
+    /// `said`. Only frames of `format` are taken.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         interface: &str,
         stream_id: u64,
         destination: MacAddress,
+        format: StreamFormat,
         folder: &Path,
         name: &str,
         said: String,
@@ -570,8 +730,7 @@ impl VideoDump {
     ) -> io::Result<Self> {
         std::fs::create_dir_all(folder)?;
         let (sink, pictures) = sync_channel::<Coded>(DUMP_QUEUE);
-        let counts = Arc::new(PictureCounts::default());
-        let receiving = Receiving::start(interface, stream_id, destination, sink, counts.clone())?;
+        let (receiving, counts) = take(interface, stream_id, destination, format, sink)?;
         let written = Arc::new(Written::default());
         let file = Arc::new(std::sync::Mutex::new(None));
         let lock = Arc::new(Lock::default());
@@ -641,8 +800,7 @@ impl VideoDump {
                         // The receiving stopped.
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    let frames = counted.frames.load(Ordering::Relaxed);
-                    watch.watch(Instant::now(), frames, &locking);
+                    watch.watch(Instant::now(), counted.frames(), &locking);
                 }
                 if let Some(Err(error)) = dumping.as_mut().map(Dumping::finish) {
                     println!("{said}: can't write: {error}");
@@ -682,16 +840,7 @@ impl VideoDump {
 
     /// The stream's counters as a listener's, as a camera's are.
     pub fn stats(&self) -> ListenerStats {
-        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        ListenerStats {
-            frames_received: read(&self.counts.frames),
-            sequence_mismatches: read(&self.counts.lost),
-            late: read(&self.counts.late),
-            media_locked: read(&self.lock.locked_times),
-            media_unlocked: read(&self.lock.unlocked_times),
-            locked: self.lock.locked.load(Ordering::Relaxed),
-            ..ListenerStats::default()
-        }
+        self.counts.stats(&self.lock)
     }
 }
 
@@ -881,7 +1030,7 @@ mod tests {
     #[test]
     fn the_formats_are_video_and_offer_esp_cams() {
         let formats = formats();
-        assert_eq!(formats.len(), 15);
+        assert_eq!(formats.len(), 20);
         assert!(formats.iter().all(|format| format.is_video()));
         assert_eq!(formats[0], StreamFormat(0x0302_0100_0000_0000));
         // esp-cam's 1920x1080 4:2:0, as its model lists it.
@@ -979,8 +1128,52 @@ mod tests {
         let (offered, refused) = output_formats(&[mjpeg, audio, h264, mjpeg, sizeless]);
         assert_eq!(offered, [mjpeg, h264], "in order, each once");
         assert_eq!(refused, [audio, sizeless]);
-        assert_eq!(output_formats(&[]).0, [h264], "H.264 alone");
-        assert_eq!(output_formats(&[audio]), (vec![h264], vec![audio]));
+        let default = cvf::mjpeg_format(1, 1280, 720);
+        assert_eq!(output_formats(&[]).0, [default], "MJPEG at 720p alone");
+        assert_eq!(output_formats(&[audio]), (vec![default], vec![audio]));
+    }
+
+    #[test]
+    fn an_input_takes_basic_videos_sizes_at_any_rate() {
+        let formats = formats();
+        assert!(formats.contains(&cvf::mjpeg_format(0, 320, 240)));
+        assert!(formats.contains(&cvf::mjpeg_format(1, 320, 240)));
+        assert!(formats.contains(&raw::format((320, 240))));
+        let clusters = clusters(&formats, true);
+        assert_eq!(clusters.len(), 3);
+        assert_eq!(clusters[0].format, VideoClusterFormat::MJPEG);
+        assert_eq!(clusters[0].sizes.len(), SIZES.len(), "each size once");
+        assert_eq!(clusters[0].current_rate, 30);
+        assert_eq!(clusters[1].sizes, H264_SIZES);
+        // Raw video shows whole as its last line is due, 1079/1080 of a picture after its first.
+        assert_eq!(clusters[2].sizes, raw::INPUT_SIZES);
+        assert_eq!(clusters[2].path_latency, 33_302_468);
+        let output = clusters_for_output();
+        assert_eq!(output[0].rates, [30]);
+    }
+
+    #[test]
+    fn reservations_keep_to_basic_videos_limits() {
+        let (hd, full_hd) = (Some((1280, 720)), Some((1920, 1080)));
+        assert_eq!(
+            most_interval_frames(1000, hd, 30),
+            1,
+            "720p at 30 fits 100 Mb/s"
+        );
+        assert_eq!(most_interval_frames(100, full_hd, 30), 1);
+        assert_eq!(most_interval_frames(1000, full_hd, 30), 4);
+        assert_eq!(most_interval_frames(1000, hd, 60), 4);
+        assert_eq!(most_interval_frames(2500, full_hd, 30), 8);
+        assert_eq!(
+            most_interval_frames(10000, None, 30),
+            8,
+            "H.264 of no known size"
+        );
+        assert_eq!(most_interval_frames(0, full_hd, 30), u16::MAX);
+    }
+
+    fn clusters_for_output() -> Vec<VideoCluster> {
+        clusters(&[cvf::mjpeg_format(1, 1280, 720)], false)
     }
 
     #[test]
@@ -1031,7 +1224,7 @@ mod tests {
             Some(Vec::new()),
             Vec::new(),
             10,
-            counts,
+            Tally::Coded(counts),
             Arc::default(),
         )
         .unwrap();
@@ -1081,7 +1274,7 @@ mod tests {
             None::<Vec<u8>>,
             Vec::new(),
             1000,
-            Arc::default(),
+            Tally::Coded(Arc::default()),
             Arc::default(),
         )
         .unwrap();

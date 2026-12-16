@@ -328,7 +328,7 @@ pub struct StreamConfig {
     /// For a video output, the stream formats it offers, in hex, the
     /// first current until a controller picks another: those its app can
     /// send, H.264 or MJPEG of a size in multiples of eight up to 2040.
-    /// H.264 alone when left out.
+    /// MJPEG at 1280x720 alone when left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<String>,
     /// For a video output, the frames each class B interval its stream
@@ -537,7 +537,7 @@ impl StreamConfig {
     }
 
     /// A new video output named `name`, offering `formats`, the first
-    /// current: H.264 alone where none are given.
+    /// current: MJPEG at 1280x720 alone where none are given.
     pub fn video_output(name: impl Into<String>, formats: &[StreamFormat]) -> Self {
         StreamConfig {
             video: true,

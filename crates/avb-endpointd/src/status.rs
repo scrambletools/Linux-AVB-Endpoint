@@ -589,6 +589,9 @@ pub struct TalkerStatus {
     pub transit_ns: u32,
     /// The current stream format, as "0x" and 16 hex digits.
     pub format: String,
+    /// Where it offers H.264, the picture size to send it at, as "1920x1080": a controller may set 1280x720 instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub h264_size: String,
     /// Listeners ready for the stream, here and through the bridges: the
     /// app sends while there is one.
     pub ready: u16,

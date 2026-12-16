@@ -44,6 +44,8 @@ mod mjpeg;
 pub mod port;
 #[cfg(feature = "daemon")]
 pub mod profile;
+#[cfg(feature = "daemon")]
+mod raw;
 #[cfg(feature = "ring")]
 pub mod ring;
 #[cfg(feature = "daemon")]

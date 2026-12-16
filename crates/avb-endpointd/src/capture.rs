@@ -9,20 +9,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use atdecc::MacAddress;
+use atdecc::entity::{VideoCluster, VideoClusterFormat};
 use atdecc::stream_format::StreamFormat;
 use avb_net::stream::FrameSender;
 use avb_pipewire::VirtualCamera;
 use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
+use avb_stream::rvf::{self, Packer};
 use serde::{Deserialize, Serialize};
 
 use crate::mjpeg::{self, Encoder, Planes};
+use crate::raw;
 use crate::v4l2::{self, Mode, Stream};
 
 /// The MJPEG size every camera output offers first, which every call endpoint takes.
 pub const MJPEG_SIZE: (u32, u32) = (1280, 720);
-/// The largest H.264 picture sent.
-const H264_MOST: (u32, u32) = (1920, 1080);
+/// MJPEG's named sizes a camera output offers (Basic Video §2), 1080p where a mode covers it.
+const MJPEG_SIZES: [(u32, u32); 2] = [MJPEG_SIZE, (1920, 1080)];
+/// The named sizes H.264 is sent at, largest first (Basic Video §2).
+const H264_SIZES: [(u32, u32); 2] = [(1920, 1080), (1280, 720)];
 /// The most pictures a second sent.
 const MOST_RATE: u32 = 30;
 /// A mode slower than this is used only where no other makes the format.
@@ -46,29 +51,165 @@ const H264_HEADER: usize = 4;
 /// How long a probe streams H.264 at most, looking for its sequence parameter set.
 const PROBE_LONGEST: Duration = Duration::from_secs(2);
 
-/// The formats an output sending a camera of `modes` offers: 1280x720 MJPEG in 4:2:0, then H.264 where it has it.
-pub fn offers(modes: &[Mode]) -> Vec<StreamFormat> {
-    let mut formats = vec![cvf::mjpeg_format(1, MJPEG_SIZE.0, MJPEG_SIZE.1)];
-    if h264_mode(modes).is_some() {
+/// A camera as an output sends it: its modes, and the H.264 modes calls take, largest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Camera {
+    pub modes: Vec<Mode>,
+    pub h264: Vec<Mode>,
+}
+
+impl Camera {
+    /// The camera at `device`, its H.264 modes those a probe found call ready.
+    pub fn at(device: &Path) -> Camera {
+        let described = v4l2::describe(device).ok();
+        let card = described
+            .as_ref()
+            .map(|camera| camera.card.clone())
+            .unwrap_or_default();
+        let modes = described.map(|camera| camera.modes).unwrap_or_default();
+        let probes = Probes::path()
+            .map(|path| Probes::read(&path))
+            .unwrap_or_default();
+        Camera::of(modes, &probes, &identity(device, &card))
+    }
+
+    /// A camera of `modes`, its H.264 modes those `probes` found call ready.
+    pub fn of(modes: Vec<Mode>, probes: &Probes, identity: &str) -> Camera {
+        let h264 = h264_modes(&modes)
+            .into_iter()
+            .filter(|mode| {
+                probes
+                    .find(identity, *mode)
+                    .is_some_and(|probed| call_ready(probed.said()))
+            })
+            .collect();
+        Camera { modes, h264 }
+    }
+}
+
+/// What says which camera it is across restarts, else its card and path.
+pub fn identity(device: &Path, card: &str) -> String {
+    v4l2::identity(device).unwrap_or_else(|| format!("{card}:{}", device.display()))
+}
+
+/// The formats an output sending `camera` offers: MJPEG in 4:2:0 at 720p, and at 1080p where a mode covers it, then H.264 where calls take the camera's own, then raw video at 240p (BV-44).
+pub fn offers(camera: &Camera) -> Vec<StreamFormat> {
+    let mut formats: Vec<StreamFormat> = MJPEG_SIZES
+        .iter()
+        .filter(|&&size| size == MJPEG_SIZE || covered(&camera.modes, size))
+        .map(|&(width, height)| cvf::mjpeg_format(1, width, height))
+        .collect();
+    if !camera.h264.is_empty() {
         formats.push(cvf::h264_format());
     }
+    formats.push(raw::format(raw::SIZE));
     formats
 }
 
-/// The camera's H.264 mode sent: the largest up to 1920x1080.
-pub fn h264_mode(modes: &[Mode]) -> Option<Mode> {
-    modes
+/// Whether a JPEG or raw mode is at least `size`, so a picture of it is made without enlarging.
+fn covered(modes: &[Mode], (width, height): (u32, u32)) -> bool {
+    modes.iter().any(|mode| {
+        matches!(mode.pixel_format, v4l2::MJPEG | v4l2::JPEG | v4l2::YUYV)
+            && mode.width >= width
+            && mode.height >= height
+    })
+}
+
+/// The camera's H.264 modes at the named sizes, largest first.
+pub fn h264_modes(modes: &[Mode]) -> Vec<Mode> {
+    H264_SIZES
         .iter()
-        .filter(|mode| mode.pixel_format == v4l2::H264)
-        .filter(|mode| mode.width <= H264_MOST.0 && mode.height <= H264_MOST.1)
-        .max_by_key(|mode| {
-            (
-                mode.rate.min(MOST_RATE) >= SLOW,
-                mode.width * mode.height,
-                mode.rate,
-            )
+        .filter_map(|&size| {
+            modes
+                .iter()
+                .filter(|mode| mode.pixel_format == v4l2::H264)
+                .filter(|mode| (mode.width, mode.height) == size)
+                .max_by_key(|mode| mode.rate.min(MOST_RATE))
+                .copied()
         })
+        .collect()
+}
+
+/// The camera's largest H.264 mode at a named size.
+pub fn h264_mode(modes: &[Mode]) -> Option<Mode> {
+    h264_modes(modes).first().copied()
+}
+
+/// A mode asked for at no more than the most pictures a second sent.
+fn capped(mode: Mode) -> Mode {
+    Mode {
+        rate: mode.rate.min(MOST_RATE),
+        ..mode
+    }
+}
+
+/// The VIDEO_CLUSTERs of an output sending `camera` in `current`, H.264 at `h264_size`: MJPEG's sizes offered and H.264's, each at the rate its mode makes, `lag` after the transit time; and raw video's, which goes to the MAC [`raw::SEND_DELAY`] and `lag` after its capture.
+pub fn clusters(
+    camera: &Camera,
+    offered: &[StreamFormat],
+    current: StreamFormat,
+    h264_size: Option<(u32, u32)>,
+    lag: Duration,
+) -> Vec<VideoCluster> {
+    let latency = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
+    let rate_of = |format: StreamFormat, size| {
+        plan(format, camera, size).map_or(MOST_RATE, |plan| plan.mode().rate)
+    };
+    let pixels = |(width, height): (u32, u32)| (width as u16, height as u16);
+    let mut clusters = Vec::new();
+    let mjpeg: Vec<StreamFormat> = offered
+        .iter()
         .copied()
+        .filter(|format| crate::video::mjpeg_size(*format).is_some())
+        .collect();
+    if let Some(&first) = mjpeg.first() {
+        let sent = if mjpeg.contains(&current) {
+            current
+        } else {
+            first
+        };
+        let sizes = mjpeg
+            .iter()
+            .filter_map(|format| crate::video::mjpeg_size(*format).map(pixels))
+            .collect();
+        let rate = rate_of(sent, None);
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::MJPEG,
+            sizes,
+            vec![rate],
+            latency,
+        ));
+    }
+    if offered.contains(&cvf::h264_format()) && !camera.h264.is_empty() {
+        let sizes: Vec<(u32, u32)> = camera
+            .h264
+            .iter()
+            .map(|mode| (mode.width, mode.height))
+            .collect();
+        let size = h264_size
+            .filter(|size| sizes.contains(size))
+            .unwrap_or(sizes[0]);
+        let rate = rate_of(cvf::h264_format(), Some(size));
+        clusters.push(
+            VideoCluster::new(
+                VideoClusterFormat::H264,
+                sizes.into_iter().map(pixels).collect(),
+                vec![rate],
+                latency,
+            )
+            .at(pixels(size), rate),
+        );
+    }
+    if offered.contains(&raw::format(raw::SIZE)) {
+        let sending = u32::try_from((lag + raw::SEND_DELAY).as_nanos()).unwrap_or(u32::MAX);
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::RVF,
+            vec![raw::SIZE],
+            vec![u32::from(raw::RATE)],
+            sending,
+        ));
+    }
+    clusters
 }
 
 /// How a format's pictures are made from a camera.
@@ -90,15 +231,38 @@ impl Plan {
             Plan::H264(mode) | Plan::Jpeg(mode) | Plan::Decode(mode) | Plan::Raw(mode) => mode,
         }
     }
+
+    /// The same, its mode asked for at no more than 30 pictures a second.
+    fn capped(self) -> Plan {
+        match self {
+            Plan::H264(mode) => Plan::H264(capped(mode)),
+            Plan::Jpeg(mode) => Plan::Jpeg(capped(mode)),
+            Plan::Decode(mode) => Plan::Decode(capped(mode)),
+            Plan::Raw(mode) => Plan::Raw(capped(mode)),
+        }
+    }
 }
 
-/// How to make `format`'s pictures from a camera of `modes`, where it can.
-pub fn plan(format: StreamFormat, modes: &[Mode]) -> Option<Plan> {
-    let video = cvf::video_format(format)?;
-    if video.codec == Codec::H264 {
-        return h264_mode(modes).map(Plan::H264);
+/// How to make `format`'s pictures from `camera`, H.264 at `h264_size` or its largest, where it can; at 30 pictures a second at most.
+pub fn plan(format: StreamFormat, camera: &Camera, h264_size: Option<(u32, u32)>) -> Option<Plan> {
+    planned(format, camera, h264_size).map(Plan::capped)
+}
+
+fn planned(format: StreamFormat, camera: &Camera, h264_size: Option<(u32, u32)>) -> Option<Plan> {
+    let video = cvf::video_format(format);
+    if video.is_some_and(|video| video.codec == Codec::H264) {
+        return camera
+            .h264
+            .iter()
+            .find(|mode| h264_size.is_none_or(|size| (mode.width, mode.height) == size))
+            .copied()
+            .map(Plan::H264);
     }
-    let (width, height) = video.size?;
+    let modes = &camera.modes;
+    // Raw video's pictures are made as MJPEG's at its size would be, then converted.
+    let (width, height) = video
+        .and_then(|video| video.size)
+        .or_else(|| raw::size(format))?;
     let jpeg = |mode: &&Mode| matches!(mode.pixel_format, v4l2::MJPEG | v4l2::JPEG);
     let raw = |mode: &&Mode| mode.pixel_format == v4l2::YUYV;
     let covers = |mode: &&Mode| mode.width >= width && mode.height >= height;
@@ -271,6 +435,8 @@ pub struct Target {
     pub interval_frames: u8,
     pub transit_ns: u32,
     pub format: StreamFormat,
+    /// H.264's picture size, as its VIDEO_CLUSTER says.
+    pub h264_size: Option<(u32, u32)>,
 }
 
 impl Target {
@@ -365,6 +531,8 @@ struct Picture {
     payloads: Vec<Vec<u8>>,
     due: u32,
     codec: Codec,
+    /// Raw video's lines, and when its first frame goes on the monotonic clock: it has no payloads.
+    raw: Option<(Vec<u8>, Duration)>,
 }
 
 /// A camera output sending, its threads stopping as it's dropped.
@@ -466,11 +634,10 @@ fn capture(
 ) {
     while !stop.load(Ordering::Relaxed) {
         shared.state.store(OPENING, Ordering::Relaxed);
-        let opened = v4l2::describe(device).and_then(|camera| {
-            let plan = plan(target.format, &camera.modes)
-                .ok_or_else(|| io::Error::other("it has no mode that makes the stream's format"))?;
-            Ok((plan, Stream::open(device, plan.mode())?))
-        });
+        let camera = Camera::at(device);
+        let opened = plan(target.format, &camera, target.h264_size)
+            .ok_or_else(|| io::Error::other("it has no mode that makes the stream's format"))
+            .and_then(|plan| Ok((plan, Stream::open(device, plan.mode())?)));
         let (plan, mut stream) = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -485,7 +652,7 @@ fn capture(
         shared.set_mode(plan.mode().to_string());
         let mut coding = Coding::new(plan, target, stream.bytes_per_line as usize);
         shared.encoded.store(
-            !matches!(plan, Plan::H264(_) | Plan::Jpeg(_)),
+            coding.raw || !matches!(plan, Plan::H264(_) | Plan::Jpeg(_)),
             Ordering::Relaxed,
         );
         while !stop.load(Ordering::Relaxed) {
@@ -557,12 +724,18 @@ struct Coding {
     encoder: Encoder,
     passes: Option<bool>,
     coded: Vec<u8>,
+    /// The least time between pictures sent, and when the last one sent was captured.
+    gap: Duration,
+    last: Option<Duration>,
+    /// The target's raw video: pictures go out as lines, not coded.
+    raw: bool,
 }
 
 impl Coding {
     fn new(plan: Plan, target: &Target, stride: usize) -> Self {
         let size = cvf::video_format(target.format)
             .and_then(|video| video.size)
+            .or_else(|| raw::size(target.format))
             .map_or((0, 0), |(width, height)| (width as usize, height as usize));
         let header = if matches!(plan, Plan::H264(_)) {
             HEADER + H264_HEADER
@@ -580,6 +753,9 @@ impl Coding {
             encoder: Encoder::new(QUALITY),
             passes: None,
             coded: Vec::new(),
+            gap: picture_gap(plan.mode().rate),
+            last: None,
+            raw: rvf::raw_format(target.format).is_some(),
         }
     }
 
@@ -595,7 +771,30 @@ impl Coding {
         clock: &MediaClock,
         shared: &Shared,
     ) -> Option<Picture> {
+        // MJPEG from a camera faster than its mode's rate skips pictures, keeping to its cluster's rate; H.264 can't.
+        let mjpeg = !matches!(self.plan, Plan::H264(_));
+        if mjpeg && self.last.is_some_and(|last| captured < last + self.gap) {
+            return None;
+        }
+        self.last = Some(captured);
         let lag = Duration::from_nanos(shared.lag_ns.load(Ordering::Relaxed));
+        if self.raw {
+            let planes = match self.plan {
+                Plan::H264(_) => return None,
+                Plan::Jpeg(_) | Plan::Decode(_) => mjpeg::decode(data)?,
+                Plan::Raw(mode) => {
+                    let stride = self.stride.max(mode.width as usize * 2);
+                    mjpeg::from_yuyv(data, mode.width as usize, mode.height as usize, stride)?
+                }
+            };
+            let lines = raw::uyvy(&planes.fit(self.size.0, self.size.1));
+            return Some(Picture {
+                payloads: Vec::new(),
+                due: 0,
+                codec: Codec::Mjpeg,
+                raw: Some((lines, captured + raw::SEND_DELAY + lag)),
+            });
+        }
         let due =
             captured.as_nanos() as i64 + clock.offset() + (self.transit + lag).as_nanos() as i64;
         let (codec, payloads) = match self.plan {
@@ -640,6 +839,7 @@ impl Coding {
             payloads,
             due: due as u32,
             codec,
+            raw: None,
         })
     }
 
@@ -664,6 +864,11 @@ impl Coding {
     }
 }
 
+/// The least time between pictures at `rate` a second: three quarters of a picture's time, for the camera's jitter.
+fn picture_gap(rate: u32) -> Duration {
+    Duration::from_micros(750_000 / u64::from(rate.clamp(1, MOST_RATE)))
+}
+
 /// Sends each picture's frames as they come, spaced to keep within the reservation.
 fn send(
     sender: &FrameSender,
@@ -679,12 +884,38 @@ fn send(
     let mut sequence = 0u8;
     let mut next = Instant::now();
     let spacing = target.spacing();
+    let mut packer = rvf::raw_format(target.format)
+        .and_then(|format| Packer::new(target.stream_id, format, target.transit_ns));
+    let clock = MediaClock::gptpd(&target.interface);
+    let mut raw_next = Duration::ZERO;
     while !stop.load(Ordering::Relaxed) {
         let picture = match pictures.recv_timeout(WAIT) {
             Ok(picture) => picture,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if let Some((lines, first)) = &picture.raw {
+            let Some(packer) = packer.as_mut() else {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let sending = RawSending {
+                sender,
+                target,
+                tag,
+                stop,
+            };
+            match sending.picture(packer, lines, *first, raw_next, &clock) {
+                Some(end) => {
+                    raw_next = end + spacing;
+                    shared.pictures.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    shared.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            continue;
+        }
         let last = picture.payloads.len().saturating_sub(1);
         for (at, payload) in picture.payloads.iter().enumerate() {
             cvf::build(
@@ -692,7 +923,8 @@ fn send(
                 &Pdu {
                     stream_id: target.stream_id,
                     sequence,
-                    timestamp: Some(picture.due),
+                    timestamp: cvf::carries_time(picture.codec, payload, at == last)
+                        .then_some(picture.due),
                     h264_timestamp: None,
                     codec: picture.codec,
                     marker: at == last,
@@ -720,12 +952,54 @@ fn send(
     }
 }
 
-/// The formats a video output sending `device` offers: only those `listed`, where it lists any it can make.
-pub fn output_offers(device: &Path, listed: &[String]) -> Vec<StreamFormat> {
-    let modes = v4l2::describe(device)
-        .map(|camera| camera.modes)
-        .unwrap_or_default();
-    let offered = offers(&modes);
+/// What sends a camera output's raw pictures.
+struct RawSending<'a> {
+    sender: &'a FrameSender,
+    target: &'a Target,
+    tag: u16,
+    stop: &'a AtomicBool,
+}
+
+impl RawSending<'_> {
+    /// Sends a picture's `lines` frame by frame at the times `packer` gives, the first at `first` on the monotonic clock, put back past `after` by up to [`raw::LEEWAY`]; the time its last frame went, or none where it was left out: later than that, too late, or of another size.
+    fn picture(
+        &self,
+        packer: &mut Packer,
+        lines: &[u8],
+        first: Duration,
+        after: Duration,
+        clock: &MediaClock,
+    ) -> Option<Duration> {
+        let start = first.max(after);
+        if start > first + raw::LEEWAY || start < avb_net::clock::monotonic_now() {
+            return None;
+        }
+        let offset = clock.locked().then(|| clock.offset());
+        let mut frame = Vec::with_capacity(18 + usize::from(packer.max_frame_size()));
+        let mut last = start;
+        let start_ns = i64::try_from(start.as_nanos()).unwrap_or(i64::MAX);
+        let fitted = packer.picture(lines, start_ns, offset, |send_at, avtpdu| {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            frame.clear();
+            frame.extend_from_slice(&self.target.destination.0);
+            frame.extend_from_slice(&self.target.source.0);
+            frame.extend_from_slice(&0x8100u16.to_be_bytes());
+            frame.extend_from_slice(&self.tag.to_be_bytes());
+            frame.extend_from_slice(&0x22f0u16.to_be_bytes());
+            frame.extend_from_slice(avtpdu);
+            last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
+            std::thread::sleep(last.saturating_sub(avb_net::clock::monotonic_now()));
+            let _ = self.sender.send(&frame);
+        });
+        fitted.then_some(last)
+    }
+}
+
+/// The formats a video output sending `camera` offers: only those `listed`, where it lists any it can make.
+pub fn output_offers(camera: &Camera, listed: &[String]) -> Vec<StreamFormat> {
+    let offered = offers(camera);
     let listed: Vec<StreamFormat> = listed
         .iter()
         .filter_map(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
@@ -878,6 +1152,14 @@ mod tests {
         }
     }
 
+    /// A camera whose every H.264 mode calls take.
+    fn ready(modes: Vec<Mode>) -> Camera {
+        Camera {
+            h264: h264_modes(&modes),
+            modes,
+        }
+    }
+
     /// The desk's Anker PowerConf C200, as V4L2 lists it.
     fn c200() -> Vec<Mode> {
         let mut modes = Vec::new();
@@ -900,32 +1182,148 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_offers_720p_mjpeg_then_h264() {
+    fn a_camera_offers_720p_mjpeg_then_1080p_then_h264_then_raw_240p() {
         let mjpeg = cvf::mjpeg_format(1, 1280, 720);
-        assert_eq!(offers(&c200()), [mjpeg, cvf::h264_format()]);
-        let raw_only = [mode(v4l2::YUYV, 640, 480, 30)];
-        assert_eq!(offers(&raw_only), [mjpeg]);
-        assert_eq!(offers(&[]), [mjpeg]);
+        let full_hd = cvf::mjpeg_format(1, 1920, 1080);
+        let raw = raw::format(raw::SIZE);
+        assert_eq!(
+            offers(&ready(c200())),
+            [mjpeg, full_hd, cvf::h264_format(), raw]
+        );
+        let raw_only = ready(vec![mode(v4l2::YUYV, 640, 480, 30)]);
+        assert_eq!(offers(&raw_only), [mjpeg, raw], "720p, enlarged");
+        assert_eq!(offers(&Camera::default()), [mjpeg, raw]);
+    }
+
+    /// Raw video at 240p is made as MJPEG would be, from the smallest mode that covers it, then sent as lines.
+    #[test]
+    fn raw_240p_is_made_from_the_smallest_mode_that_covers_it() {
+        let raw = raw::format(raw::SIZE);
+        assert_eq!(
+            plan(raw, &ready(c200()), None),
+            Some(Plan::Jpeg(mode(v4l2::MJPEG, 320, 240, 30)))
+        );
+        let raw_only = ready(vec![mode(v4l2::YUYV, 640, 480, 30)]);
+        let target = Target {
+            interface: "enp5s0".into(),
+            source: MacAddress([2, 0, 0, 0, 0, 1]),
+            destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb6]),
+            stream_id: 1,
+            vlan: 2,
+            pcp: 2,
+            interval_frames: 2,
+            transit_ns: 50_000_000,
+            format: raw,
+            h264_size: None,
+        };
+        let mut coding = Coding::new(Plan::Raw(mode(v4l2::YUYV, 640, 480, 30)), &target, 1280);
+        assert!(coding.raw);
+        let yuyv = [16u8, 128].repeat(640 * 480);
+        let clock = MediaClock::monotonic();
+        let picture = coding
+            .picture(&yuyv, Duration::from_secs(1), &clock, &Shared::default())
+            .expect("a picture");
+        let (lines, first) = picture.raw.expect("raw lines");
+        assert_eq!(lines.len(), 320 * 2 * 240);
+        assert_eq!(&lines[..4], &[128, 16, 128, 16], "black stays black");
+        assert_eq!(first, Duration::from_secs(1) + raw::SEND_DELAY);
+        assert!(plan(raw, &raw_only, None).is_some());
+    }
+
+    /// The C200's own H.264 is Main 5.1, which no call takes, so it offers MJPEG alone.
+    #[test]
+    fn only_h264_calls_take_is_offered() {
+        let desk = "usb:291a:3369:ACNV9P1D43346732:0105";
+        let probe = |mode: Mode, said: [u8; 3]| Probed {
+            camera: desk.into(),
+            mode: mode.to_string(),
+            profile_idc: said[0],
+            constraints: said[1],
+            level_idc: said[2],
+        };
+        let (large, small) = (
+            mode(v4l2::H264, 1920, 1080, 30),
+            mode(v4l2::H264, 1280, 720, 30),
+        );
+        let mut probes = Probes::default();
+        assert_eq!(Camera::of(c200(), &probes, desk).h264, []);
+        probes.probed.push(probe(large, [77, 0, 51]));
+        assert_eq!(Camera::of(c200(), &probes, desk).h264, [], "Main 5.1");
+        probes.probed.push(probe(small, [66, 0xc0, 31]));
+        let camera = Camera::of(c200(), &probes, desk);
+        assert_eq!(camera.h264, [small]);
+        assert!(offers(&camera).contains(&cvf::h264_format()));
+        assert_eq!(h264_modes(&c200()), [large, small]);
+    }
+
+    /// Each cluster lists its sizes and the rate its mode makes, H.264 at the size a controller set.
+    #[test]
+    fn clusters_describe_what_the_camera_sends() {
+        let camera = ready(c200());
+        let offered = offers(&camera);
+        let lag = Duration::from_millis(12);
+        let clusters = clusters(&camera, &offered, offered[0], Some((1280, 720)), lag);
+        assert_eq!(clusters.len(), 3);
+        assert_eq!(
+            (clusters[2].format, clusters[2].sizes.as_slice()),
+            (VideoClusterFormat::RVF, &[raw::SIZE][..])
+        );
+        assert_eq!(clusters[2].path_latency, 52_000_000, "capture to the MAC");
+        assert_eq!(clusters[0].format, VideoClusterFormat::MJPEG);
+        assert_eq!(clusters[0].sizes, [(1280, 720), (1920, 1080)]);
+        assert_eq!(
+            (clusters[0].current_rate, clusters[0].path_latency),
+            (30, 12_000_000)
+        );
+        assert_eq!(clusters[1].format, VideoClusterFormat::H264);
+        assert_eq!(clusters[1].sizes, [(1920, 1080), (1280, 720)]);
+        assert_eq!(clusters[1].current_size, (1280, 720));
+        let slow = ready(vec![mode(v4l2::YUYV, 640, 480, 10)]);
+        let mjpeg = cvf::mjpeg_format(1, 1280, 720);
+        let clusters = clusters_of(&slow, mjpeg);
+        assert_eq!((clusters.len(), clusters[0].current_rate), (1, 10));
+    }
+
+    fn clusters_of(camera: &Camera, format: StreamFormat) -> Vec<VideoCluster> {
+        clusters(camera, &[format], format, None, Duration::ZERO)
+    }
+
+    /// A camera that sends faster than 30 a second is asked for 30, and MJPEG skips pictures that come too soon.
+    #[test]
+    fn mjpeg_keeps_to_30_pictures_a_second() {
+        let fast = ready(vec![mode(v4l2::MJPEG, 1280, 720, 60)]);
+        let mjpeg = cvf::mjpeg_format(1, 1280, 720);
+        assert_eq!(
+            plan(mjpeg, &fast, None),
+            Some(Plan::Jpeg(mode(v4l2::MJPEG, 1280, 720, 30)))
+        );
+        assert_eq!(picture_gap(30), Duration::from_micros(25_000));
+        assert_eq!(picture_gap(60), picture_gap(30));
     }
 
     #[test]
     fn each_format_finds_its_way_from_the_camera() {
-        let c200 = c200();
+        let c200 = ready(c200());
         let mjpeg = cvf::mjpeg_format(1, 1280, 720);
         assert_eq!(
-            plan(mjpeg, &c200),
+            plan(mjpeg, &c200, None),
             Some(Plan::Jpeg(mode(v4l2::MJPEG, 1280, 720, 30)))
         );
         assert_eq!(
-            plan(cvf::h264_format(), &c200),
+            plan(cvf::h264_format(), &c200, None),
             Some(Plan::H264(mode(v4l2::H264, 1920, 1080, 30)))
+        );
+        assert_eq!(
+            plan(cvf::h264_format(), &c200, Some((1280, 720))),
+            Some(Plan::H264(mode(v4l2::H264, 1280, 720, 30)))
         );
         let raw = [
             mode(v4l2::YUYV, 640, 480, 30),
             mode(v4l2::YUYV, 1280, 720, 10),
         ];
+        let raw = ready(raw.to_vec());
         assert_eq!(
-            plan(mjpeg, &raw),
+            plan(mjpeg, &raw, None),
             Some(Plan::Raw(mode(v4l2::YUYV, 640, 480, 30))),
             "fast first"
         );
@@ -934,7 +1332,7 @@ mod tests {
             mode(v4l2::YUYV, 640, 480, 30),
         ];
         assert_eq!(
-            plan(mjpeg, &big),
+            plan(mjpeg, &ready(big.to_vec()), None),
             Some(Plan::Decode(mode(v4l2::MJPEG, 1920, 1080, 30)))
         );
         let large_raw = [
@@ -942,11 +1340,11 @@ mod tests {
             mode(v4l2::YUYV, 1280, 800, 30),
         ];
         assert_eq!(
-            plan(mjpeg, &large_raw),
+            plan(mjpeg, &ready(large_raw.to_vec()), None),
             Some(Plan::Raw(mode(v4l2::YUYV, 1280, 800, 30)))
         );
-        assert_eq!(plan(cvf::h264_format(), &raw), None);
-        assert_eq!(plan(mjpeg, &[]), None);
+        assert_eq!(plan(cvf::h264_format(), &raw, None), None);
+        assert_eq!(plan(mjpeg, &Camera::default(), None), None);
     }
 
     #[test]
@@ -1004,6 +1402,7 @@ mod tests {
             interval_frames: 1,
             transit_ns: 50_000_000,
             format: cvf::mjpeg_format(1, 1280, 720),
+            h264_size: None,
         };
         assert_eq!(target.frames_per_picture(30), 133);
         assert_eq!(target.spacing(), Duration::from_micros(250));

@@ -980,18 +980,25 @@ impl Endpoint {
     ) -> Self {
         let mut streams = config.stream_configs();
         // A video output offers the formats its app can send that a
-        // listener here would read; H.264 alone where it lists none.
-        let video_outputs: Vec<Vec<StreamFormat>> = streams
+        // listener here would read; MJPEG at 720p alone where it lists none.
+        let cameras: Vec<Option<crate::capture::Camera>> = streams
             .iter()
             .map(|stream| {
+                let device = stream
+                    .capture_device()
+                    .filter(|_| stream.is_video_output())?;
+                Some(crate::capture::Camera::at(std::path::Path::new(device)))
+            })
+            .collect();
+        let video_outputs: Vec<Vec<StreamFormat>> = streams
+            .iter()
+            .zip(&cameras)
+            .map(|(stream, camera)| {
                 if !stream.is_video_output() {
                     return Vec::new();
                 }
-                if let Some(device) = stream.capture_device() {
-                    return crate::capture::output_offers(
-                        std::path::Path::new(device),
-                        &stream.formats,
-                    );
+                if let Some(camera) = camera {
+                    return crate::capture::output_offers(camera, &stream.formats);
                 }
                 let (offered, refused) = video::output_formats(&stream.offered_formats());
                 for format in refused {
@@ -1241,6 +1248,31 @@ impl Endpoint {
             .collect();
         let mut entity = Entity::new(model, &addressed);
         entity.set_call(call_settings(&config));
+        // Each video stream's VIDEO_CLUSTERs: a camera's from its modes, an app's or a listener's from its formats.
+        for (at, &place) in out_streams.iter().enumerate() {
+            let stream = &streams[place];
+            if !stream.video {
+                continue;
+            }
+            let model = &entity.model().outputs[at];
+            let clusters = match &cameras[place] {
+                Some(camera) => crate::capture::clusters(
+                    camera,
+                    &model.formats,
+                    model.current_format,
+                    None,
+                    std::time::Duration::from_nanos(stream.video_lag_ns.unwrap_or(0)),
+                ),
+                None => video::clusters(&model.formats, false),
+            };
+            entity.set_video_clusters(false, at as u16, clusters);
+        }
+        for (at, &place) in in_streams.iter().enumerate() {
+            if streams[place].video {
+                let clusters = video::clusters(&entity.model().inputs[at].formats, true);
+                entity.set_video_clusters(true, at as u16, clusters);
+            }
+        }
         Endpoint {
             config,
             entity,
@@ -1533,6 +1565,81 @@ impl Endpoint {
             Some(input) => self.stream_name(true, input),
             None => "the internal clock".into(),
         }
+    }
+
+    /// Its camera output's VIDEO_CLUSTERs again, from the camera as it is and the format and H.264 size chosen now.
+    fn refresh_camera_clusters(&mut self, at: u16) {
+        let config = self.out_config(at);
+        let Some(device) = config.capture_device().map(PathBuf::from) else {
+            return;
+        };
+        let lag = Duration::from_nanos(config.video_lag_ns.unwrap_or(0));
+        let camera = crate::capture::Camera::at(&device);
+        let Some(model) = self.entity.model().outputs.get(usize::from(at)) else {
+            return;
+        };
+        let clusters = crate::capture::clusters(
+            &camera,
+            &model.formats,
+            model.current_format,
+            self.h264_size(at),
+            lag,
+        );
+        self.entity.set_video_clusters(false, at, clusters);
+    }
+
+    /// The size its video output sends H.264 at, as its cluster says.
+    fn h264_size(&self, at: u16) -> Option<(u32, u32)> {
+        self.entity
+            .video_clusters(false, at)
+            .iter()
+            .find(|cluster| cluster.format == atdecc::entity::VideoClusterFormat::H264)
+            .map(|cluster| {
+                (
+                    u32::from(cluster.current_size.0),
+                    u32::from(cluster.current_size.1),
+                )
+            })
+    }
+
+    /// The frames each class B interval its video output reserves: as configured, within Basic Video's limit for a link of `link_speed` Mb/s and the stream's picture size and rate (BV-13).
+    fn video_interval_frames(&self, at: u16, link_speed: u32) -> u16 {
+        let asked = self.out_config(at).video_interval_frames();
+        let Some(model) = self.entity.model().outputs.get(usize::from(at)) else {
+            return asked;
+        };
+        let format = model.current_format;
+        let cluster = atdecc::entity::VideoClusterFormat::of(format).and_then(|wanted| {
+            self.entity
+                .video_clusters(false, at)
+                .iter()
+                .find(|cluster| cluster.format == wanted)
+        });
+        let size = video::mjpeg_size(format).or_else(|| {
+            cluster.map(|cluster| {
+                (
+                    u32::from(cluster.current_size.0),
+                    u32::from(cluster.current_size.1),
+                )
+            })
+        });
+        let rate = cluster.map_or(video::CAMERA_RATE, |cluster| cluster.current_rate);
+        asked.min(video::most_interval_frames(link_speed, size, rate))
+    }
+
+    /// What its video output reserves: raw video's frames as they're packed, a line or part of one each, else whole Ethernet payloads as [`Self::video_interval_frames`] allows.
+    fn video_reservation(&self, at: u16, link_speed: u32) -> (u16, u16) {
+        self.entity
+            .model()
+            .outputs
+            .get(usize::from(at))
+            .and_then(|model| crate::raw::reservation(model.current_format))
+            .unwrap_or_else(|| {
+                (
+                    video::OUTPUT_FRAME_SIZE,
+                    self.video_interval_frames(at, link_speed),
+                )
+            })
     }
 
     /// An output's stream as configured.
@@ -4237,7 +4344,7 @@ impl Runtime {
             .outputs
             .get(usize::from(out.1))?
             .current_format;
-        let frames = endpoint.out_config(out.1).video_interval_frames();
+        let (_, frames) = endpoint.video_reservation(out.1, self.link_speed);
         Some(crate::capture::Target {
             interface: self.interface.clone(),
             source: self.mac,
@@ -4251,6 +4358,7 @@ impl Runtime {
                 .max_transit_time(out.1)
                 .unwrap_or(video::OUTPUT_TRANSIT),
             format,
+            h264_size: endpoint.h264_size(out.1),
         })
     }
 
@@ -4500,11 +4608,19 @@ impl Runtime {
             .filter_map(|stream| stream.capture_device().map(PathBuf::from))
             .collect();
         for seen in &self.local_cameras {
-            let Some(mode) = crate::capture::h264_mode(&seen.camera.modes) else {
+            // Each H.264 mode at a named size is probed once, as each is offered only where calls take it.
+            let unprobed = crate::capture::h264_modes(&seen.camera.modes)
+                .into_iter()
+                .find(|mode| {
+                    self.probes.find(&seen.identity, *mode).is_none()
+                        && !self
+                            .probes_tried
+                            .contains(&format!("{} {mode}", seen.identity))
+                });
+            let Some(mode) = unprobed else {
                 continue;
             };
             if !named.contains(&seen.path)
-                || self.probes.find(&seen.identity, mode).is_some()
                 || sending.iter().any(|(device, _)| device == &seen.path)
                 || !self
                     .probes_tried
@@ -4573,10 +4689,14 @@ impl Runtime {
                 crate::status::LocalCamera {
                     device: seen.path.display().to_string(),
                     card: seen.camera.card.clone(),
-                    formats: crate::capture::offers(modes)
-                        .iter()
-                        .map(|format| format!("{:#018x}", format.0))
-                        .collect(),
+                    formats: crate::capture::offers(&crate::capture::Camera::of(
+                        modes.clone(),
+                        &self.probes,
+                        &seen.identity,
+                    ))
+                    .iter()
+                    .map(|format| format!("{:#018x}", format.0))
+                    .collect(),
                     modes: modes.iter().map(ToString::to_string).collect(),
                     encoded_only: !modes.iter().any(|mode| {
                         matches!(
@@ -4653,7 +4773,7 @@ impl Runtime {
                     held: false,
                     model: endpoint.config.model.clone(),
                     generic_model: endpoint.generic_model,
-                    streams: stream_statuses(endpoint, blocked),
+                    streams: stream_statuses(endpoint, blocked, self.link_speed),
                     state: if streaming {
                         "streaming"
                     } else if listening {
@@ -5139,6 +5259,9 @@ impl Runtime {
                 while let Some(event) = self.endpoints[index].entity.poll_event() {
                     self.entity_event(index, event);
                 }
+                while let Some(change) = self.endpoints[index].entity.take_video_change() {
+                    self.video_changed(index, change);
+                }
                 while let Some(event) = self.endpoints[index].entity.poll_call_event() {
                     self.call_event(index, event);
                 }
@@ -5326,15 +5449,12 @@ impl Runtime {
             .outputs
             .get(usize::from(out.1))?
             .current_format;
-        // Video, sent by its app: the whole of an Ethernet frame, as many
-        // each class B interval as the output asks; audio one frame each
-        // interval of its class, which its format decides, of the size
-        // the format makes.
+        // Video, sent by its app or camera: the whole of an Ethernet
+        // frame, as many each class B interval as the output asks, or raw
+        // video's lines; audio one frame each interval of its class, which
+        // its format decides, of the size the format makes.
         let (max_frame_size, max_interval_frames) = if format.is_video() {
-            (
-                video::OUTPUT_FRAME_SIZE,
-                endpoint.out_config(out.1).video_interval_frames(),
-            )
+            endpoint.video_reservation(out.1, self.link_speed)
         } else {
             let media = avb_stream::media::Media::of(format)?;
             (media.pdu_length() as u16, 1)
@@ -6540,6 +6660,7 @@ impl Runtime {
                     &self.interface,
                     stream.stream_id.0,
                     *destination,
+                    stream_model.current_format,
                     &folder,
                     &stream_model.name,
                     name.clone(),
@@ -6756,10 +6877,10 @@ impl Runtime {
         }
     }
 
-    /// A video input's MJPEG `stream`, taken at the first of
+    /// A video input's MJPEG or raw video `stream`, taken at the first of
     /// `destinations`, shown on its talker's camera, `shown`, or else on
     /// a camera of its own while it listens; none, said why, where its
-    /// format is no MJPEG or PipeWire doesn't run.
+    /// format is no MJPEG or raw video or PipeWire doesn't run.
     fn start_camera(
         &self,
         input: In,
@@ -6771,9 +6892,10 @@ impl Runtime {
         let name = self.in_name(input);
         let model = self.endpoints[input.0].entity.model();
         let format = model.inputs.get(usize::from(input.1))?.current_format;
-        let Some((width, height)) = video::mjpeg_size(format) else {
+        let Some((width, height)) = video::mjpeg_size(format).or_else(|| video::raw_size(format))
+        else {
             log(format!(
-                "{name}: {:#018x} is no MJPEG of a size, which a camera takes; counting its frames",
+                "{name}: {:#018x} is no MJPEG or raw video of a size, which a camera takes; counting its frames",
                 format.0
             ));
             return None;
@@ -6803,7 +6925,13 @@ impl Runtime {
         };
         let destination = *destinations.first()?;
         let started = camera.and_then(|camera| {
-            CameraFeed::start(&self.interface, stream.stream_id.0, destination, camera)
+            CameraFeed::start(
+                &self.interface,
+                stream.stream_id.0,
+                destination,
+                format,
+                camera,
+            )
         });
         match started {
             Ok(feed) => Some(feed),
@@ -6836,6 +6964,31 @@ impl Runtime {
         // The stream it was settled on has a listener fewer here.
         self.update_listener(input);
         self.update_own_talkers();
+    }
+
+    /// A controller set the picture size or rate a video stream's cluster sends: a camera output's capture starts again at it, and its reservation is declared again.
+    fn video_changed(&mut self, index: usize, change: atdecc::entity::VideoChange) {
+        let codec = if change.format == atdecc::entity::VideoClusterFormat::H264 {
+            "H.264"
+        } else {
+            "MJPEG"
+        };
+        log(format!(
+            "{}: {codec} at {}x{}, {} a second",
+            self.endpoints[index].stream_name(change.input, change.stream),
+            change.size.0,
+            change.size.1,
+            change.rate
+        ));
+        if change.input {
+            return;
+        }
+        let out = Out(index, change.stream);
+        self.endpoints[index].refresh_camera_clusters(change.stream);
+        self.output_mut(out).talker = None;
+        self.withdraw_talker(out);
+        self.redeclare_changed(out);
+        self.update_capture(out);
     }
 
     fn entity_event(&mut self, index: usize, event: EntityEvent) {
@@ -6892,6 +7045,7 @@ impl Runtime {
                     }
                 } else {
                     let out = Out(index, at);
+                    self.endpoints[index].refresh_camera_clusters(at);
                     self.output_mut(out).talker = None;
                     self.withdraw_talker(out);
                     self.redeclare_changed(out);
@@ -8549,7 +8703,11 @@ impl Runtime {
 /// Each of an entity's streams as the status has it: what it does, and,
 /// while it does not run, what keeps it from running, `blocked` where
 /// that is the same for every stream.
-fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamStatus> {
+fn stream_statuses(
+    endpoint: &Endpoint,
+    blocked: Option<Blocked>,
+    link_speed: u32,
+) -> Vec<StreamStatus> {
     let model = endpoint.entity.model();
     endpoint
         .streams
@@ -8593,7 +8751,7 @@ fn stream_statuses(endpoint: &Endpoint, blocked: Option<Blocked>) -> Vec<StreamS
             };
             let talker = output
                 .filter(|_| stream.is_video_output())
-                .and_then(|at| talker_status(endpoint, at as u16));
+                .and_then(|at| talker_status(endpoint, at as u16, link_speed));
             let dump = input.and_then(|at| match &endpoint.inputs[at].listener {
                 Some(Listening::Dump(dump)) => Some(dump.status()),
                 _ => None,
@@ -8695,7 +8853,7 @@ fn probed(camera: &str, mode: crate::v4l2::Mode, said: [u8; 3]) -> crate::captur
 
 /// A video output's stream as the daemon advertises it, for the app that
 /// sends it; none until the entity runs.
-fn talker_status(endpoint: &Endpoint, at: u16) -> Option<TalkerStatus> {
+fn talker_status(endpoint: &Endpoint, at: u16, link_speed: u32) -> Option<TalkerStatus> {
     let (stream_id, destination) = endpoint.entity.output_stream(at)?;
     let format = endpoint
         .entity
@@ -8704,6 +8862,7 @@ fn talker_status(endpoint: &Endpoint, at: u16) -> Option<TalkerStatus> {
         .get(usize::from(at))?
         .current_format;
     let output = endpoint.outputs.get(usize::from(at))?;
+    let (max_frame_size, interval_frames) = endpoint.video_reservation(at, link_speed);
     Some(TalkerStatus {
         stream_id: format!("0x{:016x}", stream_id.0),
         destination: if destination == UNADDRESSED {
@@ -8714,13 +8873,17 @@ fn talker_status(endpoint: &Endpoint, at: u16) -> Option<TalkerStatus> {
         vlan: VLAN,
         pcp: CLASS_B_PRIORITY,
         class: "B".into(),
-        max_frame_size: video::OUTPUT_FRAME_SIZE,
-        interval_frames: endpoint.out_config(at).video_interval_frames(),
+        max_frame_size,
+        interval_frames,
         transit_ns: endpoint
             .entity
             .max_transit_time(at)
             .unwrap_or(video::OUTPUT_TRANSIT),
         format: format!("{:#018x}", format.0),
+        h264_size: endpoint
+            .h264_size(at)
+            .map(|(width, height)| format!("{width}x{height}"))
+            .unwrap_or_default(),
         ready: output.app_ready,
         failed: output.app_failed,
     })
@@ -9338,7 +9501,7 @@ mod tests {
         endpoint.set_muted(&wanted, None);
         assert_eq!(muted(&endpoint), [false, true, false]);
         assert!(endpoint.config.streams[1].muted);
-        let statuses = stream_statuses(&endpoint, None);
+        let statuses = stream_statuses(&endpoint, None, 0);
         let said: Vec<(bool, bool)> = statuses[..3]
             .iter()
             .map(|status| (status.call, status.muted))
@@ -9577,7 +9740,7 @@ mod tests {
         assert_eq!(delays, [None, Some(38_000_000)]);
         assert_eq!(endpoint.config.streams[1].least_delay, Some(38_000_000));
         // Not listening, it says no playout yet.
-        let statuses = stream_statuses(&endpoint, None);
+        let statuses = stream_statuses(&endpoint, None, 0);
         assert_eq!(statuses[1].playout_ns, None);
         wanted[1].least_delay = None;
         endpoint.set_least_delays(&wanted);
@@ -9832,7 +9995,7 @@ mod tests {
             device.entity.max_transit_time(3),
             Some(video::OUTPUT_TRANSIT)
         );
-        let status = talker_status(&device, 3).unwrap();
+        let status = talker_status(&device, 3, 0).unwrap();
         assert_eq!(
             status.stream_id,
             format!("0x{:016x}", output_stream(mac, 0x70, 3).0)
@@ -9846,8 +10009,8 @@ mod tests {
         assert_eq!(status.transit_ns, 50_000_000);
         assert_eq!(status.format, "0x030200800000a05a");
         assert_eq!((status.ready, status.failed), (0, false));
-        assert!(talker_status(&device, 0).is_some(), "any output has one");
-        let statuses = stream_statuses(&device, None);
+        assert!(talker_status(&device, 0, 0).is_some(), "any output has one");
+        let statuses = stream_statuses(&device, None, 0);
         let row = statuses.iter().find(|row| row.name == "Video").unwrap();
         assert!(row.talker.is_some() && row.video && row.audio == "none");
         assert!(statuses.iter().filter(|row| row.talker.is_some()).count() == 1);
@@ -9944,9 +10107,9 @@ mod tests {
         assert!(!device.call_receiving(), "no call");
     }
 
-    /// A video output sending a camera offers 1280x720 MJPEG in 4:2:0 where the camera isn't there to say more, is off until a listener is ready, and takes holders and lag in place.
+    /// A video output sending a camera offers 1280x720 MJPEG in 4:2:0, then raw video at 240p, where the camera isn't there to say more, is off until a listener is ready, and takes holders and lag in place.
     #[test]
-    fn a_camera_output_offers_720p_mjpeg() {
+    fn a_camera_output_offers_720p_mjpeg_and_raw_240p() {
         let camera = "/dev/v4l/by-id/usb-none-video-index0";
         let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
         assert!(config.set_video_capture(Some(camera)));
@@ -9969,10 +10132,13 @@ mod tests {
             .position(|stream| stream.name == "Video")
             .expect("a video output");
         let video = &device.entity.model().outputs[at];
+        let raw = crate::raw::format(crate::raw::SIZE);
         assert_eq!(
             (video.formats.as_slice(), video.current_format),
-            ([mjpeg].as_slice(), mjpeg)
+            ([mjpeg, raw].as_slice(), mjpeg)
         );
+        // Raw video reserves its lines as they're packed, two in each class B interval.
+        assert_eq!(crate::raw::reservation(raw), Some((672, 2)));
         let index = u16::try_from(at).unwrap();
         let stream = device.out_config(index).clone();
         assert!(!stream.muted);
