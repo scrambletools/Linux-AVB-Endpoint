@@ -4,6 +4,49 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.7.2] (2026-12-16)
+
+A call app can now line up sound and pictures from what each side
+states. The video offset and the call sound's capture lag go into the
+clusters, and avb-media reads the other side's back.
+
+### Video
+
+- `video_lag_ns` on an app's video output is the time from a picture's
+  capture to its going to the MAC. The output's VIDEO_CLUSTERs state it
+  as their path latency and change in place with it (BV-41). A camera
+  output stated it already.
+- A raw output's cluster states its 40 ms capture-to-MAC delay, or
+  `video_lag_ns` where that is longer, where it stated 0 (BV-52).
+- A call app using avb-media clears `video_lag_ns` as it starts and
+  stops, as it does `least_delay`.
+
+### Audio
+
+- The Call output's AUDIO_CLUSTER states, once measured, how long its
+  sound waits from capture beyond what its presentation times take
+  back (BA-09).
+
+### Crates
+
+- avb-media: `Context::set_video_offset` and `Network::set_video_offset`
+  send the video output's pictures that long after capture and have its
+  clusters state it, through `video_lag_ns` on Linux and from its own
+  entity on a Mac. `set_sent_video_lag` still works but states nothing.
+- avb-media: `Context::path_latency` reads the path latency a talker
+  output's cluster states for its current format, as
+  `Latency::Reading`, `Stated` or `NotStated`, again every five seconds
+  while asked.
+- avb-endpointd: `config::RAW_VIDEO_DELAY_NS`.
+
+### Dependencies
+
+- atdecc 0.5.2, whose controller sends AEM commands that keep their
+  answers out of its model, for reading another entity's video
+  clusters.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.7.1...avb-endpointd-v0.7.2
+
 ## [0.7.1] (2026-12-16)
 
 Video streams now keep to the Basic Video profile, raw video included,
