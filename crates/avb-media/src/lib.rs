@@ -58,7 +58,10 @@ pub use atdecc::aem::{StreamInfo, StreamInfoFlags, StreamInputCounters};
 pub use atdecc::stream_format::StreamFormat;
 pub use atdecc::{EntityId, MacAddress};
 pub use sound::Sound;
-pub use video::{Codec, Coded, Counts, VideoFormat, WatchState, Watching, video_format};
+pub use video::{
+    Codec, Coded, Counts, Packing, Planes, RawFormat, VideoFormat, WatchState, Watched, Watching,
+    raw_format, rvf, video_format,
+};
 
 use runtime::Input;
 
@@ -408,16 +411,19 @@ impl Network {
         // A few pictures' room: a player behind by more skips them.
         let (sink, pictures) = std::sync::mpsc::sync_channel(8);
         let counts = Arc::new(Counts::default());
+        let raw_counts = Arc::new(rvf::Counts::default());
         let _ = self.inputs.send(Input::See {
             id,
             talker,
             sink,
             counts: counts.clone(),
+            raw_counts: raw_counts.clone(),
         });
         Watching {
             id,
             pictures,
             counts,
+            raw_counts,
             inputs: self.inputs.clone(),
             hold,
         }

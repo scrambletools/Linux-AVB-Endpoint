@@ -1,6 +1,7 @@
 //! Video plaa sends from this computer's entity, on Linux: pictures as a
 //! camera codes them, H.264 access units or JPEGs, each packed in IEEE
-//! 1722's compressed video frames as avb-stream's `cvf` packs them and
+//! 1722's compressed video frames as avb-stream's `cvf` packs them, or raw
+//! 4:2:2 pictures line by line as `rvf` packs them, and
 //! sent on the port by plaa itself, through the helper's socket. The
 //! stream is avb-endpointd's video output: the daemon describes it,
 //! advertises it and has controllers connect it, and says in its status
@@ -20,6 +21,7 @@ use avb_net::clock::{monotonic_now, precise_sleeps};
 use avb_net::stream::FrameSender;
 use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
+use avb_stream::rvf::{self, Packer, RawFormat};
 
 /// AVTP's ethertype, and the VLAN tag's.
 const ETHERTYPE_AVTP: u16 = 0x22f0;
@@ -37,6 +39,15 @@ const MOST_WAITING: usize = 4;
 /// The longest the thread waits for a picture or sleeps at once, so that
 /// it sees it should stop.
 const WAIT: Duration = Duration::from_millis(100);
+
+/// The most pictures a second sent, the output's VIDEO_CLUSTER rate.
+pub const MOST_RATE: u32 = 30;
+
+/// From a raw picture's capture to its first frame's going to the MAC: the same for every picture, so each line is due a constant time after it was taken (Basic Video §4.1).
+pub const RAW_DELAY: Duration = Duration::from_millis(40);
+
+/// How far a raw picture's start may be put back for the one before to finish: a quarter of a picture at [`MOST_RATE`], so a faster camera has every other picture left out rather than falling behind.
+const RAW_LEEWAY: Duration = Duration::from_micros(250_000 / MOST_RATE as u64);
 /// NAL unit types: an IDR slice, a sequence parameter set and a picture
 /// parameter set.
 const IDR: u8 = 5;
@@ -85,10 +96,16 @@ impl Talker {
     fn slot(&self) -> Duration {
         self.interval / u32::from(self.interval_frames.max(1))
     }
+
+    /// The frames the reservation carries in one picture's time at [`MOST_RATE`]: a picture of more is left out (Basic Video §4).
+    fn frames_per_picture(&self) -> usize {
+        let picture = Duration::from_secs(1) / MOST_RATE;
+        (picture.as_nanos() / self.slot().as_nanos().max(1)) as usize
+    }
 }
 
-/// A picture to send: an H.264 access unit in Annex B, or a whole JPEG,
-/// with when it was taken on the monotonic clock, as
+/// A picture to send: an H.264 access unit in Annex B, a whole JPEG, or
+/// for raw video its lines in UYVY order, with when it was taken on the monotonic clock, as
 /// [`avb_net::clock::monotonic_now`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -114,8 +131,9 @@ pub struct SendCounts {
     /// Frames sent.
     pub frames: AtomicU64,
     /// Pictures left out: no listener, a format the output does not
-    /// send, a JPEG RFC 2435 cannot carry, or the thread too far behind;
-    /// H.264 then waits for its next key picture.
+    /// send, a JPEG RFC 2435 cannot carry, more than the reservation
+    /// carries in a picture's time, or the thread too far behind; H.264
+    /// then waits for its next key picture.
     pub dropped: AtomicU64,
     /// Pictures whose last frame went out too close to when it was due.
     pub late: AtomicU64,
@@ -229,6 +247,8 @@ struct Packing {
     pps: Option<Vec<u8>>,
     /// H.264 dropped a picture: those after it wait for a key picture.
     broken: bool,
+    /// Raw video's packer, for the stream, format and transit time it was made for.
+    raw: Option<((u64, StreamFormat, Duration), Packer)>,
     /// The frame being built, and its AVTP data unit.
     frame: Vec<u8>,
     avtpdu: Vec<u8>,
@@ -254,10 +274,22 @@ fn run(
             counts.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        if let Some(raw) = rvf::raw_format(talker.format) {
+            if !send_raw(sender, clock, &talker, raw, &picture, packing, counts, stop) {
+                return;
+            }
+            continue;
+        }
         let Some(payloads) = pack(&talker, &picture.data, packing) else {
             counts.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        // A picture bigger than the reservation carries in its time would run into the next one's.
+        if payloads.len() > talker.frames_per_picture() {
+            packing.broken = true;
+            counts.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let now = monotonic_now();
         packing.next = packing.next.max(now);
         // The frames before it would take longer to go than the transit
@@ -281,13 +313,14 @@ fn run(
         let timestamp = due.map(|due| due as u32);
         let mut sent_all = true;
         for (index, payload) in payloads.iter().enumerate() {
+            let marker = index + 1 == payloads.len();
             let pdu = Pdu {
                 stream_id: talker.stream_id,
                 sequence: packing.sequence,
-                timestamp,
+                timestamp: timestamp.filter(|_| cvf::carries_time(codec, payload, marker)),
                 h264_timestamp: timestamp.filter(|_| codec == Codec::H264),
                 codec,
-                marker: index + 1 == payloads.len(),
+                marker,
                 payload,
             };
             cvf::build(&mut packing.avtpdu, &pdu);
@@ -314,6 +347,72 @@ fn run(
             counts.late.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Sends a raw picture line by line across its frame period, the first frame [`RAW_DELAY`] after it was taken, each line due the transit time after it goes; its start is put back past the last picture's end by up to [`RAW_LEEWAY`], and one later than that, too late to send, or of another size than the format's, is left out. False where told to stop meanwhile.
+#[allow(clippy::too_many_arguments)]
+fn send_raw(
+    sender: &FrameSender,
+    clock: &MediaClock,
+    talker: &Talker,
+    raw: RawFormat,
+    picture: &Picture,
+    packing: &mut Packing,
+    counts: &SendCounts,
+    stop: &AtomicBool,
+) -> bool {
+    let transit = talker.transit;
+    let made_for = (talker.stream_id, talker.format, transit);
+    if packing.raw.as_ref().is_none_or(|(key, _)| *key != made_for) {
+        let transit_ns = u32::try_from(transit.as_nanos()).unwrap_or(u32::MAX);
+        packing.raw =
+            Packer::new(talker.stream_id, raw, transit_ns).map(|packer| (made_for, packer));
+    }
+    let Packing {
+        raw, frame, next, ..
+    } = packing;
+    let Some((_, packer)) = raw else {
+        counts.dropped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    };
+    let due = picture.taken + RAW_DELAY;
+    let first = due.max(*next);
+    if first > due + RAW_LEEWAY || first < monotonic_now() {
+        counts.dropped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let first_send = i64::try_from(first.as_nanos()).unwrap_or(i64::MAX);
+    let offset = clock.locked().then(|| clock.offset());
+    let (mut sent_all, mut stopped, mut last) = (true, false, first);
+    let fitted = packer.picture(&picture.data, first_send, offset, |send_at, avtpdu| {
+        if stopped {
+            return;
+        }
+        ethernet(frame, talker, avtpdu);
+        last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
+        if !wait_until(last, stop) {
+            stopped = true;
+            return;
+        }
+        match sender.send(frame) {
+            Ok(()) => {
+                counts.frames.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                sent_all = false;
+                counts.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    if !fitted {
+        counts.dropped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    *next = last + talker.slot();
+    if sent_all && !stopped {
+        counts.pictures.fetch_add(1, Ordering::Relaxed);
+    }
+    !stopped
 }
 
 /// A picture's payloads in the output's format, at most as large as its
@@ -550,6 +649,17 @@ mod tests {
         }
         let whole = whole.expect("the picture comes back");
         assert_eq!(h264::nal_units(&whole.data), vec![sps, pps, &idr[..]]);
+    }
+
+    #[test]
+    fn a_picture_keeps_to_what_the_reservation_carries_in_its_time() {
+        let talker = talker(cvf::mjpeg_format(1, 1280, 720));
+        assert_eq!(talker.frames_per_picture(), 133);
+        let doubled = Talker {
+            interval_frames: 2,
+            ..talker
+        };
+        assert_eq!(doubled.frames_per_picture(), 266);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use crate::extension::{Asked, Bind, Context, Extension};
 #[cfg(target_os = "macos")]
 use crate::host::Host;
 use crate::sound::Sound;
-use crate::video::{Coded, Counts, WatchState};
+use crate::video::{Counts, WatchState, Watched};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::watch::Watcher;
 use crate::{AudioError, Config, Found, Ptp, Snapshot, Stream, TalkerState};
@@ -134,8 +134,9 @@ pub(crate) enum Input {
     See {
         id: u64,
         talker: End,
-        sink: SyncSender<Coded>,
+        sink: SyncSender<Watched>,
         counts: Arc<Counts>,
+        raw_counts: Arc<avb_stream::rvf::Counts>,
     },
     /// Stop watching the one of this number.
     Unwatch(u64),
@@ -593,12 +594,13 @@ impl Runtime {
                 talker,
                 sink,
                 counts,
+                raw_counts,
             } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                self.watcher.watch(id, talker, sink, counts);
+                self.watcher.watch(id, talker, sink, (counts, raw_counts));
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
-                    let _ = (sink, counts);
+                    let _ = (sink, counts, raw_counts);
                     self.unwatchable.insert(id, talker);
                 }
             }

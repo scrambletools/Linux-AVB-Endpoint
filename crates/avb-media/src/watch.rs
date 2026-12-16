@@ -1,7 +1,8 @@
 //! The talkers' video streams plaa watches, on Linux and on a Mac: each
 //! stream's ID and address read from its talker's stream output, the
 //! stream reserved on the port (`avb_stream::reservation`), and its frames
-//! taken as they come (`avb_stream::cvf::receive`). One reservation serves
+//! taken as they come (`avb_stream::cvf::receive`, or `rvf::receive` for
+//! raw video). One reservation serves
 //! them all, made as the first is watched and withdrawn as the last stops.
 //! On a Mac it is plaa's own participants' beside the system's, which
 //! keeps the port, and the pictures are timed by macOS's gPTP clock; there
@@ -12,12 +13,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Sender, SyncSender, TrySendError};
 use std::time::Duration;
 
 use atdecc::aem::StreamInfoFlags;
 use atdecc::controller::Controller;
 use atdecc::descriptor::DescriptorType;
+use atdecc::stream_format::StreamFormat;
 use atdecc::{EntityId, Instant};
 use avb_mrp::msrp::TalkerDeclaration;
 #[cfg(target_os = "macos")]
@@ -26,9 +29,10 @@ use avb_mrp::sharing::Notice;
 use avb_net::MacAddress;
 use avb_stream::cvf::receive::Receiving;
 use avb_stream::reservation::{Heard, Reservation};
+use avb_stream::rvf;
 
 use crate::runtime::Input;
-use crate::video::{Coded, Counts, WatchState};
+use crate::video::{Counts, WatchState, Watched as Picture};
 
 /// A stream's end: an entity, and its stream output's index.
 type End = (EntityId, u16);
@@ -55,16 +59,19 @@ const AGAIN: Duration = Duration::from_millis(200);
 
 struct Watched {
     talker: End,
-    sink: SyncSender<Coded>,
+    sink: SyncSender<Picture>,
     counts: Arc<Counts>,
+    raw_counts: Arc<rvf::Counts>,
     /// Its stream's ID, and its address where the talker says it.
     stream: Option<(u64, Option<MacAddress>)>,
+    /// The format its talker sends, which says how its frames are taken.
+    format: Option<StreamFormat>,
     asked_at: Option<Duration>,
     /// The reservation has been asked to listen to it.
     listening: bool,
     /// The talker's declaration, as the port registers it.
     declared: Option<TalkerDeclaration>,
-    receiving: Option<Receiving>,
+    receiving: Option<Taking>,
     /// Why its frames cannot be taken.
     blocked: Option<String>,
     /// Its frames counted at the last turn, and when that count last
@@ -75,13 +82,98 @@ struct Watched {
     flowing: bool,
 }
 
+/// A stream's frames being taken: compressed video, or raw; with the format its talker said, where it said one.
+enum Taking {
+    Coded(Receiving, Option<StreamFormat>),
+    Raw(rvf::receive::Receiving, Option<StreamFormat>),
+}
+
+impl Taking {
+    fn destination(&self) -> MacAddress {
+        match self {
+            Taking::Coded(receiving, _) => receiving.destination,
+            Taking::Raw(receiving, _) => receiving.destination,
+        }
+    }
+
+    fn format(&self) -> Option<StreamFormat> {
+        match self {
+            Taking::Coded(_, format) | Taking::Raw(_, format) => *format,
+        }
+    }
+}
+
+/// A channel for one kind of picture, each handed on to `sink` as a watched picture, `skipped` called for one it has no room for; it ends as the receiving sending on it stops.
+fn forward<T: Send + 'static>(
+    sink: SyncSender<Picture>,
+    skipped: impl Fn() + Send + 'static,
+    wrap: fn(T) -> Picture,
+) -> io::Result<SyncSender<T>> {
+    let (sender, taken) = std::sync::mpsc::sync_channel::<T>(2);
+    std::thread::Builder::new()
+        .name("avb-watch".into())
+        .spawn(move || {
+            while let Ok(picture) = taken.recv() {
+                match sink.try_send(wrap(picture)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => skipped(),
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+        })?;
+    Ok(sender)
+}
+
+/// Takes a stream's frames as its `format` says: raw video through `rvf`, else compressed video through `cvf`, as it was before its format was known.
+fn take(
+    interface: &str,
+    stream_id: u64,
+    destination: MacAddress,
+    format: Option<StreamFormat>,
+    watched: &Watched,
+) -> io::Result<Taking> {
+    let clock = crate::video::media_clock(interface);
+    if let Some((format, raw)) = format.and_then(|format| Some((format, rvf::raw_format(format)?)))
+    {
+        let counts = watched.raw_counts.clone();
+        let skipped = counts.clone();
+        let sink = forward(
+            watched.sink.clone(),
+            move || {
+                skipped.skipped.fetch_add(1, Ordering::Relaxed);
+            },
+            Picture::Raw,
+        )?;
+        let receiving = rvf::receive::Receiving::start_with_clock(
+            interface,
+            stream_id,
+            destination,
+            raw,
+            sink,
+            counts,
+            clock,
+        )?;
+        return Ok(Taking::Raw(receiving, Some(format)));
+    }
+    let counts = watched.counts.clone();
+    let skipped = counts.clone();
+    let sink = forward(
+        watched.sink.clone(),
+        move || {
+            skipped.skipped.fetch_add(1, Ordering::Relaxed);
+        },
+        Picture::Coded,
+    )?;
+    let receiving =
+        Receiving::start_with_clock(interface, stream_id, destination, sink, counts, clock)?;
+    Ok(Taking::Coded(receiving, format))
+}
+
 impl Watched {
     /// Notes whether its frames still come.
     fn follow(&mut self, since: Duration) {
-        let frames = self
-            .counts
-            .frames
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let frames = self.counts.frames.load(Ordering::Relaxed)
+            + self.raw_counts.frames.load(Ordering::Relaxed);
         if frames != self.frames {
             self.frames = frames;
             self.frame_at = Some(since);
@@ -188,16 +280,19 @@ impl Watcher {
         &mut self,
         id: u64,
         talker: End,
-        sink: SyncSender<Coded>,
-        counts: Arc<Counts>,
+        sink: SyncSender<Picture>,
+        counts: (Arc<Counts>, Arc<rvf::Counts>),
     ) {
+        let (counts, raw_counts) = counts;
         self.watched.insert(
             id,
             Watched {
                 talker,
                 sink,
                 counts,
+                raw_counts,
                 stream: None,
+                format: None,
                 asked_at: None,
                 listening: false,
                 declared: None,
@@ -570,6 +665,7 @@ impl Watcher {
                     .then_some(info.stream_dest_mac);
                 (info.stream_id.0 != 0).then_some((info.stream_id.0, destination))
             });
+            watched.format = info.map(|info| info.stream_format).or(watched.format);
             match found {
                 Some(stream) => {
                     if watched.stream.map(|(id, _)| id) != Some(stream.0) {
@@ -644,31 +740,14 @@ impl Watcher {
             else {
                 continue;
             };
-            if watched
-                .receiving
-                .as_ref()
-                .is_some_and(|receiving| receiving.destination == destination)
-            {
+            let format = watched.format;
+            if watched.receiving.as_ref().is_some_and(|receiving| {
+                receiving.destination() == destination && receiving.format() == format
+            }) {
                 continue;
             }
             watched.receiving = None;
-            #[cfg(target_os = "linux")]
-            let receiving = Receiving::start(
-                &self.interface,
-                stream_id,
-                destination,
-                watched.sink.clone(),
-                watched.counts.clone(),
-            );
-            #[cfg(target_os = "macos")]
-            let receiving = Receiving::start_with_clock(
-                &self.interface,
-                stream_id,
-                destination,
-                watched.sink.clone(),
-                watched.counts.clone(),
-                crate::video::media_clock(&self.interface),
-            );
+            let receiving = take(&self.interface, stream_id, destination, format, watched);
             match receiving {
                 Ok(receiving) => {
                     watched.receiving = Some(receiving);

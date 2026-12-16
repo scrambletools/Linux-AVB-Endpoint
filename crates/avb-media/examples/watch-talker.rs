@@ -93,13 +93,18 @@ fn main() {
     let mut states: Vec<(f64, String)> = Vec::new();
     let mut looked = start;
     while Instant::now() < until {
-        if let Some(coded) = watching.next(Duration::from_millis(100)) {
+        if let Some(picture) = watching.next(Duration::from_millis(100)) {
             first.get_or_insert(start.elapsed());
             last = Some(start.elapsed());
             pictures += 1;
-            keys += u64::from(coded.key);
-            timed += u64::from(coded.at.is_some());
-            if let Some(at) = coded.at {
+            // A raw picture is whole by itself, and shows at its last line's time.
+            let (key, at) = match picture {
+                avb_media::Watched::Coded(coded) => (coded.key, coded.at),
+                avb_media::Watched::Raw(raw) => (true, raw.last_at),
+            };
+            keys += u64::from(key);
+            timed += u64::from(at.is_some());
+            if let Some(at) = at {
                 let now = Instant::now();
                 margins.push(if at >= now {
                     (at - now).as_secs_f64() * 1000.0
@@ -119,7 +124,9 @@ fn main() {
     for (at, state) in &states {
         println!("{at:.2} s: {state}");
     }
-    let [frames, lost, made, dropped, late, skipped] = counts.read();
+    let (coded, raw) = (counts.read(), watching.raw_counts().read());
+    let [frames, lost, made, dropped, late, skipped]: [u64; 6] =
+        std::array::from_fn(|at| coded[at] + raw[at]);
     println!(
         "came out of plaa's reading before presentation (ms): {}",
         spread(&mut margins)

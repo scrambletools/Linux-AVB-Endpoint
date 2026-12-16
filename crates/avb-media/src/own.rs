@@ -27,15 +27,16 @@ use std::time::Duration;
 use atdecc::avtp::subtype;
 use atdecc::entity::{
     CallEvent, CallSettings, ClockQuality, EndpointModel, Entity, EntityEvent, Gptp, ProbedStream,
-    StreamModel, UNADDRESSED,
+    StreamModel, UNADDRESSED, VideoCluster, VideoClusterFormat,
 };
 use atdecc::maap::{Maap, MaapEvent};
 use atdecc::stream_format::StreamFormat;
 use atdecc::{ClockIdentity, EntityId, EntityModelId, Instant, MacAddress, StreamId};
 use avb_mrp::msrp::{Domain, TalkerDeclaration};
-use avb_stream::cvf;
+use avb_stream::cvf::{self, Codec};
 use avb_stream::formats::{CLASS_B_FRAMES, aaf};
 use avb_stream::media::Media;
+use avb_stream::rvf;
 
 #[cfg(target_os = "macos")]
 use crate::runtime::Input;
@@ -71,9 +72,10 @@ const CALL_CHANNELS: u16 = 2;
 const CALL_RATE: u32 = 48_000;
 
 /// MJPEG's picture sizes the video input offers, in pixels, as
-/// avb-endpointd's video inputs offer them: the common ones, and those
-/// Scramble's ESP camera sends.
-const SIZES: [(u32, u32); 7] = [
+/// avb-endpointd's video inputs offer them: Basic Video's named ones, the
+/// common ones, and those Scramble's ESP camera sends.
+const SIZES: [(u32, u32); 8] = [
+    (320, 240),
     (640, 480),
     (800, 640),
     (800, 800),
@@ -108,9 +110,17 @@ fn call_formats() -> Vec<StreamFormat> {
         .collect()
 }
 
+/// Raw video's sizes the input takes, at 30 a second: 240p on a 100 Mb/s port, 720p at 1 Gb/s and 1080p at 2.5 Gb/s (BV-54).
+const RAW_SIZES: [(u16, u16); 3] = [(320, 240), (1280, 720), (1920, 1080)];
+
+/// Basic Video's raw format at `size` and 30 pictures a second.
+fn raw_format((width, height): (u16, u16)) -> StreamFormat {
+    rvf::basic_format(width, height, rvf::rate_code(30).unwrap_or_default())
+}
+
 /// The formats the video input takes: H.264, then progressive MJPEG at
-/// each size, 4:2:0 then 4:2:2. A controller binds it in the very format
-/// its talker sends.
+/// each size, 4:2:0 then 4:2:2, then raw video. A controller binds it in
+/// the very format its talker sends.
 fn input_formats() -> Vec<StreamFormat> {
     let mut formats = vec![cvf::h264_format()];
     for kind in [1, 0] {
@@ -120,15 +130,104 @@ fn input_formats() -> Vec<StreamFormat> {
                 .map(|&(width, height)| cvf::mjpeg_format(kind, width, height)),
         );
     }
+    formats.extend(RAW_SIZES.map(raw_format));
     formats
 }
 
-/// The formats the video output sends, as plaa codes the camera: H.264,
-/// then MJPEG at 720p in 4:2:0, which every call endpoint takes (Basic
-/// Video Profile).
+/// The formats the video output sends, as foon codes the camera: H.264,
+/// then MJPEG in 4:2:0 at 720p, which every call endpoint takes, and at
+/// 1080p (Basic Video §2), then raw video at 240p (BV-45).
 fn output_formats() -> Vec<StreamFormat> {
-    vec![cvf::h264_format(), cvf::mjpeg_format(1, 1280, 720)]
+    vec![
+        cvf::h264_format(),
+        cvf::mjpeg_format(1, 1280, 720),
+        cvf::mjpeg_format(1, 1920, 1080),
+        raw_format(RAW_SIZES[0]),
+    ]
 }
+
+/// The size foon codes H.264 at.
+const H264_SIZE: (u16, u16) = (1280, 720);
+
+/// The sizes of H.264 the input takes, largest first (Basic Video §2).
+const H264_SIZES: [(u16, u16); 2] = [(1920, 1080), H264_SIZE];
+
+/// The frame rates the input takes, its pictures shown as they're due; 30 preferred.
+const INPUT_RATES: [u32; 5] = [30, 24, 25, 50, 60];
+
+/// From a picture's due time to its showing: one 60 Hz refresh, as foon's call sync counts it.
+const SHOWING_NS: u32 = 16_666_667;
+
+/// The VIDEO_CLUSTERs of a video stream offering `formats`: MJPEG's sizes, then H.264's, then raw video's, the output's at 30 a second. A raw picture shows whole as its last line is due, (h - 1)/h of a picture after its first (BV-42).
+fn video_clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
+    let (rates, latency) = if input {
+        (INPUT_RATES.to_vec(), SHOWING_NS)
+    } else {
+        (vec![crate::video::send::MOST_RATE], 0)
+    };
+    let sizes: Vec<(u16, u16)> = formats
+        .iter()
+        .filter_map(|format| {
+            let video = cvf::video_format(*format)?;
+            let (width, height) = video.size.filter(|_| video.codec == Codec::Mjpeg)?;
+            Some((width as u16, height as u16))
+        })
+        .fold(Vec::new(), |mut sizes, size| {
+            if !sizes.contains(&size) {
+                sizes.push(size);
+            }
+            sizes
+        });
+    let mut clusters = Vec::new();
+    if !sizes.is_empty() {
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::MJPEG,
+            sizes,
+            rates.clone(),
+            latency,
+        ));
+    }
+    if formats.contains(&cvf::h264_format()) {
+        let sizes = if input {
+            H264_SIZES.to_vec()
+        } else {
+            vec![H264_SIZE]
+        };
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::H264,
+            sizes,
+            rates.clone(),
+            latency,
+        ));
+    }
+    let raw: Vec<(u16, u16)> = RAW_SIZES
+        .into_iter()
+        .filter(|&size| formats.contains(&raw_format(size)))
+        .collect();
+    if let Some(&(_, tallest)) = raw.iter().max_by_key(|(_, height)| *height) {
+        let picture = 1_000_000_000 / u64::from(RAW_RATE);
+        let lines = u64::from(tallest);
+        let last_line = picture * (lines - 1) / lines;
+        let latency = if input {
+            latency.saturating_add(u32::try_from(last_line).unwrap_or(u32::MAX))
+        } else {
+            0
+        };
+        clusters.push(VideoCluster::new(
+            VideoClusterFormat::RVF,
+            raw,
+            vec![RAW_RATE],
+            latency,
+        ));
+    }
+    clusters
+}
+
+/// Raw video's one frame rate.
+const RAW_RATE: u32 = 30;
+
+/// Class B's measurement intervals a second.
+const CLASS_B_INTERVALS: u32 = 4000;
 
 /// One of the entity's streams each way, by what it carries: its output
 /// and its input have the same index.
@@ -187,7 +286,8 @@ pub(crate) enum OwnEvent {
 
 /// One of the entity's outputs: its stream, the address MAAP gave it, how
 /// long after a picture or sample is taken it is due at the listeners,
-/// its format, and the most octets a frame of it takes.
+/// its format, the most octets a frame of it takes, and the most frames
+/// in a class B interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnOutput {
     pub(crate) stream_id: u64,
@@ -195,6 +295,7 @@ pub(crate) struct OwnOutput {
     pub(crate) transit: Duration,
     pub(crate) format: StreamFormat,
     pub(crate) frame_size: u16,
+    pub(crate) interval_frames: u16,
 }
 
 impl OwnOutput {
@@ -208,7 +309,7 @@ impl OwnOutput {
     /// A video stream's frames: whole Ethernet payloads, as avb-endpointd's
     /// video outputs reserve. An audio stream's are its format's.
     pub(crate) const VIDEO_FRAME_SIZE: u16 = 1500;
-    /// One frame in each class measurement interval.
+    /// One frame in each class measurement interval, but for raw video's lines.
     pub(crate) const INTERVAL_FRAMES: u16 = 1;
     /// The latency the talker declares for itself, as avb-endpointd's.
     pub(crate) const LATENCY: u32 = 125_000;
@@ -221,7 +322,7 @@ impl OwnOutput {
             destination: self.destination,
             vlan_id: domain.vlan_id,
             max_frame_size: self.frame_size,
-            max_interval_frames: Self::INTERVAL_FRAMES,
+            max_interval_frames: self.interval_frames,
             priority: domain.priority,
             rank: true,
             accumulated_latency: Self::LATENCY,
@@ -284,6 +385,9 @@ impl Own {
         };
         let streams = OwnStream::ALL.map(|stream| (output_stream_id(mac, stream), UNADDRESSED));
         let mut entity = Entity::new(model, &streams);
+        let video = OwnStream::Video.index();
+        entity.set_video_clusters(false, video, video_clusters(&output_formats(), false));
+        entity.set_video_clusters(true, video, video_clusters(&input_formats(), true));
         let transit = u32::try_from(OwnOutput::TRANSIT.as_nanos()).unwrap_or(u32::MAX);
         entity.restore_max_transit_time(OwnStream::Video.index(), transit);
         Own {
@@ -386,16 +490,30 @@ impl Own {
             .outputs
             .get(usize::from(index))?
             .current_format;
-        let frame_size = match stream {
-            OwnStream::Video => OwnOutput::VIDEO_FRAME_SIZE,
-            OwnStream::Call => u16::try_from(Media::of(format)?.pdu_length()).ok()?,
+        let transit = self.entity.max_transit_time(index)?;
+        let (frame_size, interval_frames) = match stream {
+            OwnStream::Video => match rvf::raw_format(format) {
+                Some(raw) => {
+                    let packer = rvf::Packer::new(stream_id.0, raw, transit)?;
+                    (
+                        packer.max_frame_size(),
+                        packer.max_interval_frames(CLASS_B_INTERVALS),
+                    )
+                }
+                None => (OwnOutput::VIDEO_FRAME_SIZE, OwnOutput::INTERVAL_FRAMES),
+            },
+            OwnStream::Call => (
+                u16::try_from(Media::of(format)?.pdu_length()).ok()?,
+                OwnOutput::INTERVAL_FRAMES,
+            ),
         };
         Some(OwnOutput {
             stream_id: stream_id.0,
             destination,
-            transit: Duration::from_nanos(u64::from(self.entity.max_transit_time(index)?)),
+            transit: Duration::from_nanos(u64::from(transit)),
             format,
             frame_size,
+            interval_frames,
         })
     }
 
@@ -421,6 +539,8 @@ impl Own {
     }
 
     fn take_events(&mut self) {
+        // Each cluster has one size and rate foon sends, so a controller can set only those.
+        while self.entity.take_video_change().is_some() {}
         while let Some(event) = self.entity.poll_event() {
             match event {
                 EntityEvent::InputSettled { index, stream } => {
@@ -683,10 +803,43 @@ mod tests {
     }
 
     #[test]
-    fn the_output_sends_h264_first_then_mjpeg_at_720p() {
+    fn the_output_sends_h264_first_then_mjpeg_at_720p_and_1080p_then_raw_240p() {
         assert_eq!(
             output_formats(),
-            [cvf::h264_format(), cvf::mjpeg_format(1, 1280, 720)]
+            [
+                cvf::h264_format(),
+                cvf::mjpeg_format(1, 1280, 720),
+                cvf::mjpeg_format(1, 1920, 1080),
+                raw_format((320, 240)),
+            ]
+        );
+        assert_eq!(
+            rvf::raw_format(output_formats()[3]).map(|raw| (raw.width, raw.height)),
+            Some((320, 240))
+        );
+        let clusters = video_clusters(&output_formats(), false);
+        assert_eq!(clusters[0].sizes, [(1280, 720), (1920, 1080)]);
+        assert_eq!(
+            (clusters[1].sizes.as_slice(), clusters[1].rates.as_slice()),
+            (&[H264_SIZE][..], &[30][..])
+        );
+        assert_eq!(
+            (
+                clusters[2].format,
+                clusters[2].sizes.as_slice(),
+                clusters[2].path_latency
+            ),
+            (VideoClusterFormat::RVF, &[(320, 240)][..], 0)
+        );
+        let input = video_clusters(&input_formats(), true);
+        assert_eq!(
+            (input[0].sizes.len(), input[0].path_latency),
+            (SIZES.len(), SHOWING_NS)
+        );
+        // A raw picture shows as its last line, 1079/1080 of a picture after its first, is due.
+        assert_eq!(
+            (input[2].sizes.as_slice(), input[2].path_latency),
+            (&RAW_SIZES[..], SHOWING_NS + 33_302_468)
         );
         // The input takes all it sends.
         assert!(
@@ -697,10 +850,10 @@ mod tests {
     }
 
     #[test]
-    fn the_input_takes_h264_first_then_mjpeg() {
+    fn the_input_takes_h264_first_then_mjpeg_then_raw() {
         let formats = input_formats();
         assert_eq!(formats.first(), Some(&cvf::h264_format()));
-        assert_eq!(formats.len(), 1 + 2 * SIZES.len());
+        assert_eq!(formats.len(), 1 + 2 * SIZES.len() + RAW_SIZES.len());
         assert!(formats.contains(&cvf::mjpeg_format(1, 1280, 720)));
     }
 
@@ -779,6 +932,7 @@ mod tests {
             transit: Duration::from_millis(2),
             format: cvf::h264_format(),
             frame_size: OwnOutput::VIDEO_FRAME_SIZE,
+            interval_frames: OwnOutput::INTERVAL_FRAMES,
         };
         let domain = Domain {
             class_id: 5,
