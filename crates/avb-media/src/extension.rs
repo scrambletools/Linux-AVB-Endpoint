@@ -78,6 +78,18 @@ pub(crate) struct Asked {
     pub(crate) call: Option<Option<LiveCall>>,
     pub(crate) sent_lag: Option<Option<Duration>>,
     pub(crate) least_delay: Option<Option<Duration>>,
+    pub(crate) video_offset: Option<Option<Duration>>,
+    pub(crate) latencies: Vec<End>,
+}
+
+/// What a talker output's cluster states of its path latency for its current format (Basic Audio BA-09, Basic Video BV-41): for a sound, from its capture to its going to the MAC; for a picture, the same, its presentation offset less the max transit time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Latency {
+    /// Not read yet, or being read again after the talker went or restarted.
+    Reading,
+    Stated(Duration),
+    /// The talker has no cluster for the output, or none that says.
+    NotStated,
 }
 
 /// What the thread shows an extension, and takes its asks through.
@@ -89,6 +101,7 @@ pub struct Context<'a> {
     pub(crate) controller_id: EntityId,
     pub(crate) call_entity: Option<EntityId>,
     pub(crate) call_timing: (Option<Duration>, Option<Duration>),
+    pub(crate) latencies: &'a crate::latency::Latencies,
     pub(crate) asked: &'a mut Asked,
 }
 
@@ -155,10 +168,20 @@ impl Context<'_> {
         self.asked.least_delay = Some(least);
     }
 
-    /// Has this computer's video output send its pictures due this much
-    /// later than it says, or as it says.
+    /// Has this computer's video output send its pictures due this much later than it says, or as it says, unstated in its clusters; [`set_video_offset`](Self::set_video_offset) replaces it once set.
     pub fn set_sent_video_lag(&mut self, lag: Option<Duration>) {
         self.asked.sent_lag = Some(lag);
+    }
+
+    /// Sends this computer's video output's pictures `offset` after their capture, from the next picture: a coded one due that and the max transit time after it, a raw one's first frame the larger of `offset` and [`RAW_DELAY`](crate::video::send::RAW_DELAY) after it. Its VIDEO_CLUSTERs state it at once (Basic Video BV-41), avb-endpointd's through its `video_lag_ns` on Linux, which a camera it sends follows too. None goes back to the sent lag, or to no offset.
+    pub fn set_video_offset(&mut self, offset: Option<Duration>) {
+        self.asked.video_offset = Some(offset);
+    }
+
+    /// The path latency `talker`'s output states for its current format, as last read: read from when first asked, and again every five seconds while asked within the last 30.
+    pub fn path_latency(&mut self, talker: End) -> Latency {
+        self.asked.latencies.push(talker);
+        self.latencies.get(talker)
     }
 }
 

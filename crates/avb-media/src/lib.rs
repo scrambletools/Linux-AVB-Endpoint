@@ -26,6 +26,7 @@ pub mod extension;
 mod feed;
 #[cfg(target_os = "macos")]
 mod host;
+mod latency;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mic_check;
 mod models;
@@ -53,10 +54,12 @@ pub use models::{may_take_calls, video_in_calls_only};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub use atdecc::aem::{StreamInfo, StreamInfoFlags, StreamInputCounters};
 pub use atdecc::stream_format::StreamFormat;
 pub use atdecc::{EntityId, MacAddress};
+pub use extension::Latency;
 pub use sound::Sound;
 pub use video::{
     Codec, Coded, Counts, Packing, Planes, RawFormat, VideoFormat, WatchState, Watched, Watching,
@@ -339,6 +342,11 @@ impl Network {
                 .video_output
                 .clone()
         })
+    }
+
+    /// Sends this computer's video output's pictures `offset` after their capture, as [`extension::Context::set_video_offset`] does.
+    pub fn set_video_offset(&self, offset: Option<Duration>) {
+        let _ = self.inputs.send(Input::VideoOffset(offset));
     }
 
     /// Binds a listener's input to a talker's output, in `format` or the

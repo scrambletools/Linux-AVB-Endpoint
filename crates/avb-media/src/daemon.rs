@@ -252,7 +252,7 @@ pub fn mute_call(interface: &str, muted: bool) {
         });
 }
 
-/// Mutes the Call output on `interface` and drops its Call input's least delay, as the app taking calls starts and stops.
+/// Mutes the Call output on `interface` and drops its Call input's least delay and its video output's lag, as the app taking calls starts and stops.
 pub fn end_call_before_going(interface: &str) {
     let _turn = CALL_MUTING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, last)) = CALL_MUTES
@@ -267,6 +267,7 @@ pub fn end_call_before_going(interface: &str) {
         if let Some(entity) = file.default_entity_mut() {
             entity.set_call_muted(true);
             entity.set_call_least_delay(None);
+            entity.set_video_lag(None);
         }
     });
     if let Err(error) = edited {
@@ -295,11 +296,20 @@ pub(crate) fn still_heard(asked_at: Instant, muted_now: Option<(bool, Instant)>)
     })
 }
 
-/// A least delay as avb-endpointd's settings hold it, in nanoseconds.
-fn least_delay_nanos(least: Option<Duration>) -> Option<u64> {
+/// A delay as avb-endpointd's settings hold it, in nanoseconds, none for none or zero.
+fn nanos_in_file(least: Option<Duration>) -> Option<u64> {
     least
         .filter(|least| !least.is_zero())
         .map(|least| u64::try_from(least.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The default entity's video output lag in `file`, none where it has no video output.
+fn video_lag(file: &config::Config) -> Option<Option<u64>> {
+    file.default_entity()?
+        .streams
+        .iter()
+        .find(|stream| stream.is_video_output())
+        .map(|stream| stream.video_lag_ns)
 }
 
 /// The default entity's Call input least delay in `file`, none where it has no Call input.
@@ -329,6 +339,8 @@ pub(crate) struct AudioErrors {
     call_output_muted: Option<bool>,
     /// The Call input's least delay last asked, and when, until the file is checked for it.
     call_delay_asked: Option<(Option<u64>, Instant)>,
+    /// The video output's lag last asked, and when, until the file is checked for it.
+    video_lag_asked: Option<(Option<u64>, Instant)>,
 }
 
 impl AudioErrors {
@@ -342,6 +354,7 @@ impl AudioErrors {
             call_unstamped: None,
             call_output_muted: None,
             call_delay_asked: None,
+            video_lag_asked: None,
         }
     }
 
@@ -352,6 +365,7 @@ impl AudioErrors {
         }
         self.read_at = Some(Instant::now());
         self.check_call_delay();
+        self.check_video_lag();
         let status = status::read(&self.interface);
         (self.call_playout, self.call_unstamped) =
             status.as_ref().map(call_timing).unwrap_or_default();
@@ -391,7 +405,7 @@ impl AudioErrors {
     /// Has the daemon play the Call input at least `least` after its
     /// presentation time, or as soon as it can where none.
     pub(crate) fn set_call_least_delay(&mut self, least: Option<Duration>) {
-        self.call_delay_asked = Some((least_delay_nanos(least), Instant::now()));
+        self.call_delay_asked = Some((nanos_in_file(least), Instant::now()));
         self.write_call_least_delay(least);
     }
 
@@ -411,6 +425,47 @@ impl AudioErrors {
                     );
                 }
             });
+    }
+
+    /// Has the daemon state, and its camera follow, the video output's pictures going `lag` after their capture.
+    pub(crate) fn set_video_lag(&mut self, lag: Option<Duration>) {
+        self.video_lag_asked = Some((nanos_in_file(lag), Instant::now()));
+        self.write_video_lag(lag);
+    }
+
+    fn write_video_lag(&self, lag: Option<Duration>) {
+        let interface = self.interface.clone();
+        let _ = std::thread::Builder::new()
+            .name("plaa-video-lag".into())
+            .spawn(move || {
+                let edited = config::edit(&interface, |file| {
+                    if let Some(entity) = file.default_entity_mut() {
+                        entity.set_video_lag(lag);
+                    }
+                });
+                if let Err(error) = edited {
+                    eprintln!(
+                        "avb-media: could not state the video offset on {interface}: {error}"
+                    );
+                }
+            });
+    }
+
+    /// Asks again for the last video lag where, a [`STATUS_LAG`] on, the file lacks it.
+    fn check_video_lag(&mut self) {
+        let Some((asked, asked_at)) = self.video_lag_asked else {
+            return;
+        };
+        if asked_at.elapsed() < STATUS_LAG {
+            return;
+        }
+        self.video_lag_asked = None;
+        let held = config::path(&self.interface)
+            .and_then(|path| config::load(&path).ok())
+            .and_then(|file| video_lag(&file));
+        if held.is_some_and(|held| held != asked) {
+            self.write_video_lag(asked.map(Duration::from_nanos));
+        }
     }
 
     /// Asks again for the last least delay where, a [`STATUS_LAG`] on, the file lacks it.
@@ -608,6 +663,7 @@ fn talker_of(talker: &TalkerStatus, mac: MacAddress) -> Option<Talker> {
         max_frame_size: talker.max_frame_size,
         interval_frames: talker.interval_frames.max(1),
         transit: Duration::from_nanos(u64::from(talker.transit_ns)),
+        offset: Duration::ZERO,
         format: StreamFormat(hex(&talker.format)?),
         listeners: usize::from(talker.ready),
     })
@@ -959,10 +1015,10 @@ mod tests {
 
     #[test]
     fn the_call_inputs_least_delay_is_read_as_the_file_holds_it() {
-        assert_eq!(least_delay_nanos(None), None);
-        assert_eq!(least_delay_nanos(Some(Duration::ZERO)), None);
+        assert_eq!(nanos_in_file(None), None);
+        assert_eq!(nanos_in_file(Some(Duration::ZERO)), None);
         assert_eq!(
-            least_delay_nanos(Some(Duration::from_nanos(54_667_000))),
+            nanos_in_file(Some(Duration::from_nanos(54_667_000))),
             Some(54_667_000)
         );
         let call = |direction, least_delay| config::StreamConfig {

@@ -251,6 +251,9 @@ pub enum Direction {
     In,
 }
 
+/// From an app's raw picture's capture to its first frame going to the MAC at least, as avb-media sends it: an app's raw VIDEO_CLUSTER states the larger of this and the output's `video_lag_ns`.
+pub const RAW_VIDEO_DELAY_NS: u64 = 40_000_000;
+
 /// One of an entity's streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamConfig {
@@ -384,7 +387,7 @@ pub struct StreamConfig {
     /// For a video output sending a camera, or the Mic output, the apps holding it off, which mutes it whatever `unmuted_by` says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_off_by: Vec<String>,
-    /// For a video output sending a camera, how much later its pictures are due, in ns.
+    /// For a video output, from a picture's capture to its going to the MAC, in ns, which its VIDEO_CLUSTERs state: its camera's pictures are due this much later, and an app's as the app stamps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_lag_ns: Option<u64>,
     /// Its settings this version doesn't know, written back as they were.
@@ -1209,7 +1212,7 @@ impl EndpointConfig {
                 .is_some_and(|stream| stream.hold_off(by, held))
     }
 
-    /// Has its camera's pictures due `lag` later than captured and carried, in place.
+    /// Has its video output's pictures go `lag` after their capture, its camera's due that much later than captured and carried, in place.
     pub fn set_video_lag(&mut self, lag: Option<std::time::Duration>) -> bool {
         let lag = lag
             .filter(|lag| !lag.is_zero())

@@ -46,6 +46,11 @@ pub const MOST_RATE: u32 = 30;
 /// From a raw picture's capture to its first frame's going to the MAC: the same for every picture, so each line is due a constant time after it was taken (Basic Video §4.1).
 pub const RAW_DELAY: Duration = Duration::from_millis(40);
 
+/// From a raw picture's capture to its first frame's going to the MAC, for an output with this offset.
+pub fn raw_offset(offset: Duration) -> Duration {
+    RAW_DELAY.max(offset)
+}
+
 /// How far a raw picture's start may be put back for the one before to finish: a quarter of a picture at [`MOST_RATE`], so a faster camera has every other picture left out rather than falling behind.
 const RAW_LEEWAY: Duration = Duration::from_micros(250_000 / MOST_RATE as u64);
 /// NAL unit types: an IDR slice, a sequence parameter set and a picture
@@ -72,8 +77,10 @@ pub struct Talker {
     pub max_frame_size: u16,
     /// How many frames go out in each interval at most.
     pub interval_frames: u16,
-    /// How long after a picture is taken it is due at the listeners.
+    /// The stream's max transit time.
     pub transit: Duration,
+    /// From a picture's capture to its going to the MAC, which the output's VIDEO_CLUSTERs state: a coded picture is due this and the transit time after it was taken, a raw one's first frame goes the larger of this and [`RAW_DELAY`] after.
+    pub offset: Duration,
     /// The format a controller chose, or the first the output offers.
     pub format: StreamFormat,
     /// Listeners ready for it, or connected to it by a controller: none,
@@ -90,6 +97,11 @@ impl Talker {
                 Codec::Mjpeg => 0,
             };
         usize::from(self.max_frame_size).saturating_sub(header)
+    }
+
+    /// How long after a coded picture is taken it is due at the listeners.
+    fn due_after(&self) -> Duration {
+        self.offset + self.transit
     }
 
     /// The time between two frames, the reservation's slots.
@@ -295,7 +307,7 @@ fn run(
         // The frames before it would take longer to go than the transit
         // time: it is left out, and with H.264 those after it until a key
         // picture, for the thread to catch up. One that is only late goes.
-        if packing.next > now + talker.transit {
+        if packing.next > now + talker.due_after() {
             packing.broken = true;
             counts.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -304,11 +316,11 @@ fn run(
         let Some(codec) = codec else {
             continue;
         };
-        // Due the transit time after it was taken, on gPTP time; without
-        // gPTP time it carries none, and shows as it comes.
+        // Due the offset and transit time after it was taken, on gPTP
+        // time; without gPTP time it carries none, and shows as it comes.
         let due = clock.locked().then(|| {
             let taken = i64::try_from(picture.taken.as_nanos()).unwrap_or(i64::MAX);
-            taken + clock.offset() + i64::try_from(talker.transit.as_nanos()).unwrap_or(0)
+            taken + clock.offset() + i64::try_from(talker.due_after().as_nanos()).unwrap_or(0)
         });
         let timestamp = due.map(|due| due as u32);
         let mut sent_all = true;
@@ -343,13 +355,13 @@ fn run(
         if sent_all {
             counts.pictures.fetch_add(1, Ordering::Relaxed);
         }
-        if monotonic_now() + CROSSING > picture.taken + talker.transit {
+        if monotonic_now() + CROSSING > picture.taken + talker.due_after() {
             counts.late.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Sends a raw picture line by line across its frame period, the first frame [`RAW_DELAY`] after it was taken, each line due the transit time after it goes; its start is put back past the last picture's end by up to [`RAW_LEEWAY`], and one later than that, too late to send, or of another size than the format's, is left out. False where told to stop meanwhile.
+/// Sends a raw picture line by line across its frame period, the first frame [`RAW_DELAY`] or the talker's offset after it was taken, whichever is later, each line due the transit time after it goes; its start is put back past the last picture's end by up to [`RAW_LEEWAY`], and one later than that, too late to send, or of another size than the format's, is left out. False where told to stop meanwhile.
 #[allow(clippy::too_many_arguments)]
 fn send_raw(
     sender: &FrameSender,
@@ -375,7 +387,7 @@ fn send_raw(
         counts.dropped.fetch_add(1, Ordering::Relaxed);
         return true;
     };
-    let due = picture.taken + RAW_DELAY;
+    let due = picture.taken + raw_offset(talker.offset);
     let first = due.max(*next);
     if first > due + RAW_LEEWAY || first < monotonic_now() {
         counts.dropped.fetch_add(1, Ordering::Relaxed);
@@ -574,9 +586,33 @@ mod tests {
             max_frame_size: 1500,
             interval_frames: 1,
             transit: Duration::from_millis(50),
+            offset: Duration::ZERO,
             format,
             listeners: 1,
         }
+    }
+
+    #[test]
+    fn a_coded_picture_is_due_its_offset_and_transit_after_capture_and_raw_goes_at_least_its_delay_after()
+     {
+        let mut sent = talker(cvf::h264_format());
+        assert_eq!(sent.due_after(), Duration::from_millis(50));
+        sent.offset = Duration::from_millis(30);
+        assert_eq!(sent.due_after(), Duration::from_millis(80));
+        assert_eq!(raw_offset(Duration::from_millis(30)), RAW_DELAY);
+        assert_eq!(
+            raw_offset(Duration::from_millis(55)),
+            Duration::from_millis(55)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn avb_endpointd_states_an_apps_raw_video_at_the_same_delay() {
+        assert_eq!(
+            RAW_DELAY,
+            Duration::from_nanos(avb_endpointd::config::RAW_VIDEO_DELAY_NS)
+        );
     }
 
     fn annex_b(nals: &[&[u8]]) -> Vec<u8> {

@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, mpsc::Sender};
 #[cfg(target_os = "macos")]
@@ -158,6 +158,16 @@ const INPUT_RATES: [u32; 5] = [30, 24, 25, 50, 60];
 /// From a picture's due time to its showing: one 60 Hz refresh, as foon's call sync counts it.
 const SHOWING_NS: u32 = 16_666_667;
 
+/// What an output's cluster of `format` states for pictures sent `offset` after their capture: a raw one's first frame goes at least [`RAW_DELAY`](crate::video::send::RAW_DELAY) after (BV-41, BV-52).
+fn output_latency(format: VideoClusterFormat, offset: Duration) -> u32 {
+    let offset = if format == VideoClusterFormat::RVF {
+        crate::video::send::raw_offset(offset)
+    } else {
+        offset
+    };
+    u32::try_from(offset.as_nanos()).unwrap_or(u32::MAX)
+}
+
 /// The VIDEO_CLUSTERs of a video stream offering `formats`: MJPEG's sizes, then H.264's, then raw video's, the output's at 30 a second. A raw picture shows whole as its last line is due, (h - 1)/h of a picture after its first (BV-42).
 fn video_clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
     let (rates, latency) = if input {
@@ -211,7 +221,7 @@ fn video_clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
         let latency = if input {
             latency.saturating_add(u32::try_from(last_line).unwrap_or(u32::MAX))
         } else {
-            0
+            output_latency(VideoClusterFormat::RVF, Duration::ZERO)
         };
         clusters.push(VideoCluster::new(
             VideoClusterFormat::RVF,
@@ -413,6 +423,23 @@ impl Own {
         self.entity.set_call(settings);
     }
 
+    /// Has the video output's clusters state its pictures going `offset` after their capture, in place.
+    pub(crate) fn state_video_offset(&mut self, offset: Duration) {
+        let video = OwnStream::Video.index();
+        let mut clusters = self.entity.video_clusters(false, video).to_vec();
+        for cluster in &mut clusters {
+            cluster.path_latency = output_latency(cluster.format, offset);
+        }
+        self.entity.set_video_clusters(false, video, clusters);
+    }
+
+    /// Has the Call output's cluster state the capture lag its sound's presentation times leave out (BA-09).
+    pub(crate) fn state_call_lag(&mut self, lag: Duration) {
+        let lag = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
+        self.entity
+            .set_audio_latency(false, OwnStream::Call.index(), lag);
+    }
+
     /// The grandmaster the port's gPTP follows, as macOS's gPTP says, or
     /// none while it follows none.
     pub(crate) fn set_grandmaster(&mut self, now: Instant, grandmaster: Option<u64>) {
@@ -604,7 +631,34 @@ fn call_stream() -> StreamModel {
 pub(crate) struct Running {
     entity_id: EntityId,
     stop: Arc<AtomicBool>,
+    stated: Arc<Stated>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// What the runtime has the entity state, in ns, for its thread to take up: the Call output's lag [`UNKNOWN`](Stated::UNKNOWN) until measured.
+#[cfg(target_os = "macos")]
+struct Stated {
+    video_offset: AtomicU64,
+    call_lag: AtomicU64,
+}
+
+#[cfg(target_os = "macos")]
+impl Stated {
+    const UNKNOWN: u64 = u64::MAX;
+
+    fn new() -> Stated {
+        Stated {
+            video_offset: AtomicU64::new(0),
+            call_lag: AtomicU64::new(Self::UNKNOWN),
+        }
+    }
+
+    fn take(&self) -> (u64, u64) {
+        (
+            self.video_offset.load(Ordering::Relaxed),
+            self.call_lag.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -634,21 +688,34 @@ impl Running {
         }));
         let entity_id = own.entity_id();
         let stop = Arc::new(AtomicBool::new(false));
+        let stated = Arc::new(Stated::new());
         let thread = {
-            let stop = stop.clone();
+            let (stop, stated) = (stop.clone(), stated.clone());
             std::thread::Builder::new()
                 .name("plaa-entity".into())
-                .spawn(move || run(&socket, own, &sender, &stop))?
+                .spawn(move || run(&socket, own, &sender, &stop, &stated))?
         };
         Ok(Running {
             entity_id,
             stop,
+            stated,
             thread: Some(thread),
         })
     }
 
     pub(crate) fn entity_id(&self) -> EntityId {
         self.entity_id
+    }
+
+    /// Has the entity state the video output's `offset` and the Call output's capture `lag` its stamps leave out, once known.
+    pub(crate) fn state(&self, offset: Duration, lag: Option<Duration>) {
+        let nanos = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX - 1);
+        self.stated
+            .video_offset
+            .store(nanos(offset), Ordering::Relaxed);
+        if let Some(lag) = lag {
+            self.stated.call_lag.store(nanos(lag), Ordering::Relaxed);
+        }
     }
 }
 
@@ -665,7 +732,13 @@ impl Drop for Running {
 /// The entity's loop: frames in, timers, frames out, and its events to
 /// the runtime, until told to stop; then it departs.
 #[cfg(target_os = "macos")]
-fn run(socket: &avb_net::Socket, mut own: Own, sender: &Sender<Input>, stop: &AtomicBool) {
+fn run(
+    socket: &avb_net::Socket,
+    mut own: Own,
+    sender: &Sender<Input>,
+    stop: &AtomicBool,
+    stated: &Stated,
+) {
     // The program's gPTP clock is asked for here, as the entity starts,
     // before any stream needs it.
     let clock = TimeSync::shared();
@@ -679,7 +752,16 @@ fn run(socket: &avb_net::Socket, mut own: Own, sender: &Sender<Input>, stop: &At
     own.start(now());
     let mut buffer = vec![0u8; 1522];
     let mut grandmaster_at: Option<std::time::Instant> = None;
+    let mut taken = Stated::new().take();
     while !stop.load(Ordering::Relaxed) {
+        let wanted = stated.take();
+        if wanted.0 != taken.0 {
+            own.state_video_offset(Duration::from_nanos(wanted.0));
+        }
+        if wanted.1 != taken.1 && wanted.1 != Stated::UNKNOWN {
+            own.state_call_lag(Duration::from_nanos(wanted.1));
+        }
+        taken = wanted;
         let wait = own
             .poll_timeout()
             .map_or(Running::MOST_WAIT, |at| at.saturating_duration_since(now()))
@@ -829,7 +911,7 @@ mod tests {
                 clusters[2].sizes.as_slice(),
                 clusters[2].path_latency
             ),
-            (VideoClusterFormat::RVF, &[(320, 240)][..], 0)
+            (VideoClusterFormat::RVF, &[(320, 240)][..], 40_000_000)
         );
         let input = video_clusters(&input_formats(), true);
         assert_eq!(

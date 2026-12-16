@@ -498,6 +498,8 @@ struct OutputState {
     given_up: [Option<Duration>; GENERATIONS as usize],
     /// In AVB Lite, where its copies go and whom it refuses.
     lite: LiteTalker,
+    /// The capture lag its AUDIO_CLUSTER last stated, in ns.
+    stated_latency: Option<u32>,
     /// For a video output, the listeners ready for its stream, which its
     /// app sends while there are any; and whether a bridge said it can't
     /// carry the stream to one.
@@ -1255,15 +1257,20 @@ impl Endpoint {
                 continue;
             }
             let model = &entity.model().outputs[at];
+            let lag = std::time::Duration::from_nanos(stream.video_lag_ns.unwrap_or(0));
             let clusters = match &cameras[place] {
                 Some(camera) => crate::capture::clusters(
                     camera,
                     &model.formats,
                     model.current_format,
                     None,
-                    std::time::Duration::from_nanos(stream.video_lag_ns.unwrap_or(0)),
+                    lag,
                 ),
-                None => video::clusters(&model.formats, false),
+                None => {
+                    let mut clusters = video::clusters(&model.formats, false);
+                    video::state_lag(&mut clusters, lag);
+                    clusters
+                }
             };
             entity.set_video_clusters(false, at as u16, clusters);
         }
@@ -1454,6 +1461,7 @@ impl Endpoint {
 
     /// Gives its camera and Mic outputs the holders and lag `wanted` says, in place.
     fn set_camera_settings(&mut self, wanted: &[StreamConfig]) {
+        let mut lagged = Vec::new();
         for (at, wanted) in wanted.iter().enumerate().take(self.configured) {
             let Some(held) = self.streams.get_mut(at) else {
                 continue;
@@ -1479,11 +1487,62 @@ impl Endpoint {
             }
             held.unmuted_by.clone_from(&wanted.unmuted_by);
             held.held_off_by.clone_from(&wanted.held_off_by);
+            if held.video_lag_ns != wanted.video_lag_ns && held.is_video_output() {
+                log(format!(
+                    "{} {}: pictures go {:.1} ms after capture",
+                    self.config.name,
+                    held.name,
+                    wanted.video_lag_ns.unwrap_or(0) as f64 / 1e6
+                ));
+                lagged.push(at);
+            }
             held.video_lag_ns = wanted.video_lag_ns;
             if let Some(kept) = self.config.streams.get_mut(at) {
                 kept.unmuted_by.clone_from(&wanted.unmuted_by);
                 kept.held_off_by.clone_from(&wanted.held_off_by);
                 kept.video_lag_ns = wanted.video_lag_ns;
+            }
+        }
+        for place in lagged {
+            self.restate_video_lag(place);
+        }
+    }
+
+    /// Its video output's VIDEO_CLUSTERs again for the lag it has now: a camera's from the camera, an app's in place.
+    fn restate_video_lag(&mut self, place: usize) {
+        let Some(at) = self.out_streams.iter().position(|&held| held == place) else {
+            return;
+        };
+        let at = at as u16;
+        if self.out_config(at).capture_device().is_some() {
+            self.refresh_camera_clusters(at);
+            return;
+        }
+        let lag = Duration::from_nanos(self.out_config(at).video_lag_ns.unwrap_or(0));
+        let mut clusters = self.entity.video_clusters(false, at).to_vec();
+        video::state_lag(&mut clusters, lag);
+        self.entity.set_video_clusters(false, at, clusters);
+    }
+
+    /// Has its Call output's AUDIO_CLUSTER state the capture lag its presentation times leave out, once measured (Basic Audio BA-09).
+    fn state_call_latency(&mut self) {
+        for (at, &place) in self.out_streams.iter().enumerate() {
+            let stream = &self.streams[place];
+            if !stream.call || stream.video || stream.direction != Direction::Out {
+                continue;
+            }
+            let output = &mut self.outputs[at];
+            let capture = output
+                .talker
+                .as_ref()
+                .and_then(|talker| talker.stats().capture);
+            let Some((lag, stamped)) = capture else {
+                continue;
+            };
+            let unstamped = u32::try_from(lag.saturating_sub(stamped).max(0)).unwrap_or(u32::MAX);
+            if output.stated_latency != Some(unstamped) {
+                output.stated_latency = Some(unstamped);
+                self.entity.set_audio_latency(false, at as u16, unstamped);
             }
         }
     }
@@ -5279,6 +5338,9 @@ impl Runtime {
             self.update_counters();
             for index in 0..self.endpoints.len() {
                 self.update_clock_lock(index);
+            }
+            for endpoint in &mut self.endpoints {
+                endpoint.state_call_latency();
             }
             self.update_lite_status();
         }
@@ -10065,6 +10127,68 @@ mod tests {
             ]
         );
         assert!(net_events(&read, &read).is_empty());
+    }
+
+    /// An app's video output states the lag its file gives as its pictures' path latency, in place, and its raw video at least the delay avb-media sends it at (BV-41, BV-52).
+    #[test]
+    fn an_apps_video_output_states_its_lag_in_place() {
+        use atdecc::entity::VideoClusterFormat;
+        let raw = crate::raw::format((320, 240));
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        let formats = [avb_stream::cvf::h264_format(), raw];
+        assert!(config.set_video_output(Some(&formats)));
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let make = |config: &EndpointConfig| {
+            Endpoint::new(
+                config.clone(),
+                0x70,
+                mac,
+                "enp2s0",
+                ClockIdentity(1),
+                (0, 0),
+            )
+        };
+        let latencies = |device: &Endpoint| -> Vec<(VideoClusterFormat, u32)> {
+            let at = (0..device.out_streams.len() as u16)
+                .find(|&at| device.out_config(at).is_video_output())
+                .expect("a video output");
+            let clusters = device.entity.video_clusters(false, at);
+            clusters
+                .iter()
+                .map(|cluster| (cluster.format, cluster.path_latency))
+                .collect()
+        };
+        let mut device = make(&config);
+        assert_eq!(
+            latencies(&device),
+            [
+                (VideoClusterFormat::H264, 0),
+                (VideoClusterFormat::RVF, 40_000_000)
+            ]
+        );
+        assert!(config.set_video_lag(Some(Duration::from_millis(55))));
+        device.set_camera_settings(&config.stream_configs());
+        assert_eq!(
+            latencies(&device),
+            [
+                (VideoClusterFormat::H264, 55_000_000),
+                (VideoClusterFormat::RVF, 55_000_000)
+            ]
+        );
+        assert!(config.set_video_lag(Some(Duration::from_millis(12))));
+        device.set_camera_settings(&config.stream_configs());
+        assert_eq!(
+            latencies(&device),
+            [
+                (VideoClusterFormat::H264, 12_000_000),
+                (VideoClusterFormat::RVF, 40_000_000)
+            ]
+        );
+        assert_eq!(
+            latencies(&make(&config)),
+            latencies(&device),
+            "as a new start states it"
+        );
     }
 
     /// The Mic output comes after every other output, so adding it moves none, and takes holds in place, muted while one is held.

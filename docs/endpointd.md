@@ -767,8 +767,16 @@ wake = "dbus:run.plaa"                                    # the app that sends i
   `interval_frames` frames each interval of its class, each at most
   `max_frame_size` octets of AVTP, so its payloads take
   `max_frame_size` less 24, and 4 more for H.264's timestamp; each
-  picture presented `transit_ns` after its capture. `features` lists
-  `video-output`.
+  picture presented `transit_ns` after its capture, and `video_lag_ns`
+  later where the output has one. `features` lists `video-output`.
+- **Its offset:** `video_lag_ns` on the output, which
+  `EndpointConfig::set_video_lag` sets as avb-media's `set_video_offset`
+  asks, is how long after its capture a picture goes to the MAC. The app
+  presents a coded picture that long plus `transit_ns` after its
+  capture, and sends a raw picture's first frame that long or 40 ms
+  after it, whichever is later. The output's VIDEO_CLUSTERs state it as
+  their path latency (Basic Video BV-41), the raw one at least 40 ms
+  (BV-52), and change in place with it.
 - **What the daemon does and doesn't:** it answers controllers for the
   output, its formats, stream info and max transit time, and wakes the
   output's `wake` as the first listener gets ready. It sends no frames
@@ -1098,16 +1106,17 @@ call = true
   leaves room (12 ms in class B less 5 ms), and the status says how long
   its samples waited from capture (`capture_lag_ns`) and how much of
   that the stamps take back (`capture_stamped_ns`); the rest plays later
-  than its stamps say. The input says how long after its presentation
+  than its stamps say, which the output's AUDIO_CLUSTER states as its
+  path latency once measured (Basic Audio BA-09). The input says how long after its presentation
   times it plays (`playout_ns`), the daemon's own choice about two
   seconds in, and `least_delay` on it in nanoseconds, which
   `EndpointConfig::set_call_least_delay` sets, plays it at least that
   long after them, in place, so an app can hold the sound back to its
   pictures; the journal says "<entity> <stream>: plays at least N ms
   after presentation". A call app using avb-media mutes the Call output
-  and takes `least_delay` off as it starts and as it stops, so one
-  killed mid-call leaves its delay only until it starts again, as the
-  next ring starts it.
+  and takes `least_delay` and the video output's `video_lag_ns` off as
+  it starts and as it stops, so one killed mid-call leaves them only
+  until it starts again, as the next ring starts it.
 - **Who sets it:** `EndpointConfig::set_call(Some((name, wake)))`, or
   `None` to stop. A change of name or wake takes effect in place; adding
   or taking away the call streams changes the entity's model, its other

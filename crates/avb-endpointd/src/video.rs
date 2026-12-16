@@ -210,6 +210,18 @@ pub fn clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
     clusters
 }
 
+/// Has an output's clusters state `lag`, from a picture's capture to its going to the MAC (BV-41), and an app's raw video at least [`RAW_VIDEO_DELAY_NS`](crate::config::RAW_VIDEO_DELAY_NS) (BV-52).
+pub fn state_lag(clusters: &mut [VideoCluster], lag: Duration) {
+    for cluster in clusters {
+        let lag = if cluster.format == VideoClusterFormat::RVF {
+            lag.max(Duration::from_nanos(crate::config::RAW_VIDEO_DELAY_NS))
+        } else {
+            lag
+        };
+        cluster.path_latency = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
+    }
+}
+
 /// The most frames each class B interval Basic Video lets a video stream reserve (BV-13): 1 for a stream at 720p or smaller at up to 30 a second, or on a link under 1 Gb/s; 4 at 1 Gb/s; 8 at 2.5 Gb/s or faster. A link of unknown speed, 0, sets no limit of its own.
 pub fn most_interval_frames(link_mbps: u32, size: Option<(u32, u32)>, rate: u32) -> u16 {
     let small = size.is_some_and(|(width, height)| width * height <= 1280 * 720) && rate <= 30;

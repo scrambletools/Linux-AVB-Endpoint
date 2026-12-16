@@ -140,6 +140,8 @@ pub(crate) enum Input {
     },
     /// Stop watching the one of this number.
     Unwatch(u64),
+    /// From a picture's capture to its going to the MAC on this computer's video output, or none.
+    VideoOffset(Option<Duration>),
     /// What the app sends its extension.
     Extension(Box<dyn Any + Send>),
     /// What this computer's own entity on a Mac says: a ring among them.
@@ -305,6 +307,9 @@ pub(crate) fn start(
         call: None,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         sent_lag: None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        video_offset: None,
+        latencies: crate::latency::Latencies::default(),
         #[cfg(target_os = "linux")]
         call_silent: None,
         #[cfg(target_os = "linux")]
@@ -442,6 +447,11 @@ struct Runtime {
     /// its pictures due, as the extension asks.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     sent_lag: Option<Duration>,
+    /// From a picture's capture to its going to the MAC on this computer's video output, as the extension asks, which its clusters state.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    video_offset: Option<Duration>,
+    /// The path latencies the extension asks for, read from the talkers.
+    latencies: crate::latency::Latencies,
     /// Whether the daemon's Call output was last made silent, and when:
     /// it is silent but in a call, not muted.
     #[cfg(target_os = "linux")]
@@ -613,6 +623,7 @@ impl Runtime {
             Input::Extension(input) => {
                 self.with_extension(|extension, cx| extension.input(cx, input));
             }
+            Input::VideoOffset(offset) => self.set_video_offset(offset),
             #[cfg(target_os = "macos")]
             Input::Own(crate::own::OwnEvent::Ring {
                 controller,
@@ -910,6 +921,10 @@ impl Runtime {
             self.watcher.talk(talkers);
             let taking = self.call_taking().map(|taking| taking.stream_id);
             self.watcher.hear(since, taking);
+            if let Some(own) = &self.own {
+                let offset = self.video_offset.unwrap_or_default();
+                own.state(offset, self.call_sound.unstamped());
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -939,6 +954,7 @@ impl Runtime {
         changed |= self
             .with_extension(|extension, cx| extension.turn(cx))
             .unwrap_or(false);
+        self.latencies.turn(now, &mut self.controller);
         #[cfg(target_os = "linux")]
         if self.takes_calls {
             self.follow_call_silence();
@@ -987,9 +1003,16 @@ impl Runtime {
     fn controller_event(&mut self, now: Instant, event: Event) -> bool {
         if let Event::EntityRestarted(entity) | Event::EntityOffline(entity, _) = event {
             self.watch.notifying.remove(&entity);
+            self.latencies.forget(now, entity);
         }
         match event {
             Event::CommandFinished(command, outcome) => {
+                if self
+                    .latencies
+                    .finished(now, command, outcome, &mut self.controller)
+                {
+                    return false;
+                }
                 // A listener that answers an unbind NOT_CONNECTED takes no
                 // stream already, as asked.
                 let not_connected = Outcome::Refused(Refusal::Acmp(AcmpStatus::NOT_CONNECTED));
@@ -1337,6 +1360,7 @@ impl Runtime {
                 controller_id: self.controller.entity_id(),
                 call_entity: self.call_entity(),
                 call_timing: self.call_timing(),
+                latencies: &self.latencies,
                 asked: &mut asked,
             };
             act(extension.as_mut(), &mut cx)
@@ -1344,6 +1368,19 @@ impl Runtime {
         self.extension = Some(extension);
         self.do_asked(asked);
         Some(result)
+    }
+
+    /// Sends this computer's video output's pictures `offset` after their capture, its clusters stating it: on Linux through the daemon's file, on a Mac by its own entity as it turns.
+    fn set_video_offset(&mut self, offset: Option<Duration>) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if offset != self.video_offset {
+            self.video_offset = offset;
+            #[cfg(target_os = "linux")]
+            self.audio_errors.set_video_lag(offset);
+            self.publish();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = offset;
     }
 
     /// Does what the extension asked: its bindings in turn, and how this
@@ -1354,8 +1391,17 @@ impl Runtime {
             call,
             sent_lag,
             least_delay,
+            video_offset,
+            latencies,
         } = asked;
         let now = self.now();
+        for talker in latencies {
+            self.latencies.ask(now, talker);
+        }
+        self.latencies.turn(now, &mut self.controller);
+        if let Some(offset) = video_offset {
+            self.set_video_offset(offset);
+        }
         for bind in binds {
             match bind {
                 Bind::Connect(talker, listener, format) => {
@@ -1497,6 +1543,7 @@ impl Runtime {
                 max_frame_size: declared.max_frame_size,
                 interval_frames: declared.max_interval_frames,
                 transit: output.transit,
+                offset: Duration::ZERO,
                 format: output.format,
                 listeners: usize::from(ready),
             })
@@ -1508,11 +1555,13 @@ impl Runtime {
         }
     }
 
-    /// `talker`, this computer's video output, its pictures due as much
-    /// later as the extension asks.
+    /// `talker`, this computer's video output, its pictures sent the offset the extension asks after capture, or else due its sent lag later.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn lagged(&self, mut talker: crate::video::send::Talker) -> crate::video::send::Talker {
-        talker.transit += self.sent_lag.unwrap_or_default();
+        match self.video_offset {
+            Some(offset) => talker.offset = offset,
+            None => talker.transit += self.sent_lag.unwrap_or_default(),
+        }
         talker
     }
 
