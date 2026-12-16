@@ -4,6 +4,48 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.7.1] (2026-12-16)
+
+Video streams now keep to the Basic Video profile, raw video included,
+and audio takes the Basic Audio fixes from the avb crates.
+
+### Video
+
+- Inputs take raw video at 240p, 720p and 1080p, and MJPEG at 320x240.
+  A raw input shows on its PipeWire camera like any other, or is dumped
+  as MJPEG.
+- Camera outputs also send raw 240p, converted to BT.709 4:2:2.
+- App video outputs offer MJPEG at 720p first, not H.264, and a camera
+  offers H.264 only where a probe found it call ready.
+- Each video stream is stated in VIDEO_UNIT and VIDEO_CLUSTER
+  descriptors. A controller may set the size H.264 goes out at, and the
+  talker status gives it in `h264_size`.
+- Reservations keep to Basic Video's frames per interval for the link,
+  and MJPEG from a camera keeps to 30 pictures a second.
+- The AVTP time goes only on the frames Basic Video says carry it.
+  JPEGs it doesn't allow (restart markers, other Huffman tables,
+  reserved Q) are left out.
+
+### Audio
+
+- AAF talkers send the bits below the bit depth as zero (BA-01).
+- GET_SAMPLING_RATE and GET_CLOCK_SOURCE take the standard 4 octets.
+- The sample rate can't be changed while another stream is bound or
+  streaming at the old one.
+- Mappings name only channels the stream's current format carries.
+
+### Crates
+
+- avb-media: `Watching::next` gives a `Watched`, either a coded picture
+  or a raw one, so apps that watch video match on it.
+
+### Dependencies
+
+- atdecc 0.5.1 and avb-stream 0.7.1, for raw video (RVF), the video
+  clusters and the fixes above.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.7.0...avb-endpointd-v0.7.1
+
 ## [0.7.0] (2026-12-15)
 
 The daemon is 0.6.0's with two protocol fixes from the avb crates.
