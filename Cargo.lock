@@ -51,9 +51,9 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "atdecc"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0a5b86e02d5bdd2e69097f894c16fa6bb875bef0987c10ae9ef392feca31ec"
+checksum = "a5ccaafe03b16eff3ea421d2436b344d17ab7a6578957855508d2db074f65c84"
 dependencies = [
  "avb-mrp",
  "avb-net",
