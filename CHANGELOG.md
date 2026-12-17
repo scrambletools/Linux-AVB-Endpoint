@@ -4,6 +4,44 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.7.3] (2026-12-17)
+
+Fixes from an audit against the Basic Video profile. A camera's coded
+pictures now leave by the offset its clusters state, video streams get
+class B video's transit time, and a short SET_SAMPLING_RATE can no
+longer panic the entity.
+
+### Video
+
+- A camera output's coded pictures go to the MAC by a fixed offset
+  after capture: `video_lag_ns`, or one picture's time plus the time
+  to code it where that's later. A picture whose last frame would go
+  after that is left out whole, and H.264 waits for the next key
+  picture (BV-15, BV-40).
+- The coding time allowed is the most the output's last run took, or
+  40 ms before one has run. The VIDEO_CLUSTERs state the offset, and
+  state it again when a new run measures a different time (BV-41).
+- A change to `video_lag_ns` starts the camera's capture again, so the
+  offset holds while it runs. It used to change in place.
+- An app's coded video with `video_lag_ns` set goes by it the same
+  way.
+- `h264_timestamp` is each picture's 90 kHz capture time, where it was
+  its presentation time (BV-12).
+- A video output's max transit time defaults to 50 ms (Basic Video §4).
+  Class B video had audio's 12 ms, so its pictures are now due 38 ms
+  later.
+
+### Fixes
+
+- A SET_SAMPLING_RATE on a VIDEO_CLUSTER with less than its 8 bytes is
+  answered BAD_ARGUMENTS. In 0.7.1 and 0.7.2 it panicked.
+
+### Dependencies
+
+- atdecc 0.5.3, with both atdecc fixes above.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.7.2...avb-endpointd-v0.7.3
+
 ## [0.7.2] (2026-12-16)
 
 A call app can now line up sound and pictures from what each side
