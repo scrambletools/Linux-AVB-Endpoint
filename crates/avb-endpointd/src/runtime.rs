@@ -800,6 +800,7 @@ fn call_settings(config: &EndpointConfig) -> Option<atdecc::entity::CallSettings
     Some(atdecc::entity::CallSettings {
         name: call.name.clone(),
         app_open: false,
+        previews: call.previews,
     })
 }
 
@@ -7145,6 +7146,7 @@ impl Runtime {
                 source,
                 call_id,
                 name,
+                flags,
             } => {
                 let entity = endpoint.config.name.clone();
                 let parameter = crate::wake::call_parameter(
@@ -7155,11 +7157,17 @@ impl Runtime {
                     &name,
                 );
                 log(format!(
-                    "{entity}: call {call_id:016x} rings from {name:?}, controller {:016x}; waking {}",
-                    controller.0, call.wake
+                    "{entity}: call {call_id:016x} rings from {name:?}, controller {:016x}, ring flags {:#04x}; waking {}",
+                    controller.0,
+                    flags.bits(),
+                    call.wake
                 ));
-                self.waker
-                    .ring(&bus, &parameter, format!("{entity}: {}", call.wake));
+                self.waker.ring(
+                    &bus,
+                    &parameter,
+                    flags.bits(),
+                    format!("{entity}: {}", call.wake),
+                );
             }
             _ => {}
         }
@@ -9850,6 +9858,23 @@ mod tests {
         assert_eq!(gone.look(true, Closed, 10, false), Some(NoOwner));
     }
 
+    /// Probe answers say the call app previews only where its `call` says so.
+    #[test]
+    fn previews_go_to_the_entity_as_the_file_says() {
+        let mut desk = endpoint(vec![StreamConfig::call_stream(Direction::In)]);
+        let mut call = crate::config::CallConfig {
+            name: "Desk".into(),
+            wake: "dbus:run.foon".into(),
+            previews: false,
+            unknown: crate::config::Unknown::default(),
+        };
+        desk.config.call = Some(call.clone());
+        assert!(call_settings(&desk.config).is_some_and(|settings| !settings.previews));
+        call.previews = true;
+        desk.config.call = Some(call);
+        assert!(call_settings(&desk.config).is_some_and(|settings| settings.previews));
+    }
+
     /// The call output mutes at once as the bus says the call app's name lost its owner, and for no other name.
     #[test]
     fn a_call_output_mutes_as_its_app_name_loses_its_owner() {
@@ -9868,6 +9893,7 @@ mod tests {
         desk.config.call = Some(crate::config::CallConfig {
             name: "Desk".into(),
             wake: "dbus:run.foon".into(),
+            previews: false,
             unknown: crate::config::Unknown::default(),
         });
         assert_eq!(
@@ -9910,6 +9936,7 @@ mod tests {
         desk.config.call = Some(crate::config::CallConfig {
             name: "Desk".into(),
             wake: "dbus:run.plaa".into(),
+            previews: false,
             unknown: crate::config::Unknown::default(),
         });
         assert_eq!(desk.call_watch().as_deref(), Some("run.plaa"));
@@ -9949,6 +9976,7 @@ mod tests {
         endpoint.config.call = Some(crate::config::CallConfig {
             name: "Desk".into(),
             wake: "unit:plaa.service".into(),
+            previews: false,
             unknown: crate::config::Unknown::default(),
         });
         assert_eq!(endpoint.call_watch(), None);
@@ -9991,6 +10019,7 @@ mod tests {
         desk.config.call = Some(crate::config::CallConfig {
             name: "Desktop".into(),
             wake: "dbus:run.plaa".into(),
+            previews: false,
             unknown: crate::config::Unknown::default(),
         });
         assert_eq!(

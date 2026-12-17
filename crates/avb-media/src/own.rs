@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use atdecc::DescriptorType;
 use atdecc::avtp::subtype;
+use atdecc::call::RingFlags;
 use atdecc::entity::{
     CallEvent, CallSettings, ClockQuality, EndpointModel, Entity, EntityEvent, Gptp,
     InputReservation, OutputReservation, ProbedStream, StreamModel, UNADDRESSED, VideoCluster,
@@ -296,12 +297,13 @@ pub(crate) enum OwnEvent {
     /// A controller asked whether this computer takes calls.
     Probed,
     /// A new call rings, from the controller `controller`, whose frames
-    /// come from `source`.
+    /// come from `source`, with what its Ring says of it.
     Ring {
         controller: EntityId,
         source: MacAddress,
         call_id: u64,
         name: String,
+        flags: RingFlags,
     },
     /// An output as a call sends on it, or none while MAAP has given it no
     /// address.
@@ -673,11 +675,13 @@ impl Own {
                     source,
                     call_id,
                     name,
+                    flags,
                 } => self.events.push_back(OwnEvent::Ring {
                     controller,
                     source,
                     call_id,
                     name,
+                    flags,
                 }),
                 _ => {}
             }
@@ -754,11 +758,13 @@ impl Running {
     const GRANDMASTER_EVERY: Duration = Duration::from_secs(1);
 
     /// The entity on `interface`, named `name`, taking calls by
-    /// `call_name`; what it says goes to `sender`.
+    /// `call_name`, with preview where `previews`; what it says goes to
+    /// `sender`.
     pub(crate) fn start(
         interface: &str,
         name: &str,
         call_name: &str,
+        previews: bool,
         sender: Sender<Input>,
     ) -> std::io::Result<Running> {
         let socket = avb_net::Socket::open(interface, atdecc::ETHERTYPE_AVTP)?;
@@ -769,6 +775,7 @@ impl Running {
             name: call_name.into(),
             // It runs in plaa, so a ring shows at once.
             app_open: true,
+            previews,
         }));
         let entity_id = own.entity_id();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1280,6 +1287,7 @@ mod tests {
         own.set_call(Some(CallSettings {
             name: "Mac mini".into(),
             app_open: true,
+            previews: true,
         }));
         let start = Instant::from_nanos(0);
         own.start(start);
@@ -1288,15 +1296,24 @@ mod tests {
         own.handle_frame(now, CALLER, &probe);
         assert_eq!(own.poll_event(), Some(OwnEvent::Probed));
         let mut name = [0u8; Ring::MAX_LEN];
-        let length = Ring { name: "Desk" }
-            .encode(&mut name)
-            .expect("the name encodes");
+        let length = Ring {
+            name: "Desk",
+            flags: RingFlags::PREVIEW_OK,
+        }
+        .encode(&mut name)
+        .expect("the name encodes");
         let ring = call_command(&own, CallMessageType::RING, 7, &name[..length]);
         own.handle_frame(now, CALLER, &ring);
         let answered: Vec<_> = std::iter::from_fn(|| own.poll_transmit())
             .filter(|(to, bytes)| *to == CALLER && bytes.first() == Some(&subtype::AECP))
             .collect();
         assert_eq!(answered.len(), 2, "Probe and Ring are answered");
+        let pdu = atdecc::aecp::VendorUniquePdu::decode(&answered[0].1).expect("a response");
+        let probed = atdecc::call::CallMessage::from_pdu(&pdu).expect("a call message");
+        let flags = atdecc::call::ProbeAnswer::decode(probed.data)
+            .expect("an answer")
+            .flags;
+        assert!(flags.contains(atdecc::call::CallFlags::PREVIEW));
         assert_eq!(
             own.poll_event(),
             Some(OwnEvent::Ring {
@@ -1304,6 +1321,7 @@ mod tests {
                 source: CALLER,
                 call_id: 7,
                 name: "Desk".into(),
+                flags: RingFlags::PREVIEW_OK,
             })
         );
         // The same Ring sent again, its answer lost, rings once.

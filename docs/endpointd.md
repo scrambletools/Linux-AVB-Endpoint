@@ -1027,7 +1027,8 @@ call = true
   protocol ID `8C-1F-64-36-C0-09`, as `atdecc::call` encodes them: a u16
   message (bit 15 `u`, always 0), a u16 version (2), a u64 `call_id`,
   then the message's own fields. Probe 1, Ring 2, Ringing 3, Accept 4,
-  Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9. From version 2 the
+  Decline 5, Busy 6, Cancel 7, Hang up 8, Alive 9, and Preview 10 from
+  AV Calling's proposed version 3, with its flags. From version 2 the
   caller's response to Ringing and the callee's Accept carry its streams
   (`CallStreams`): its entity, then its video output and its call sound
   output, each an index and its current format (`0xFFFF` and 0 for
@@ -1038,7 +1039,10 @@ call = true
   goes between the two apps' controllers, and gets NOT_IMPLEMENTED here,
   as does everything while `call` is left out.
 - **Probe:** SUCCESS with flags (bit 0 takes calls, bit 1 the app is
-  open), then the name: a length octet and at most 64 octets of UTF-8.
+  open, bit 5 the app supports call preview), then the name: a length
+  octet and at most 64 octets of UTF-8. Bit 5 is set only with
+  `previews = true` in `call`, which an app that supports preview
+  writes; released apps don't.
   Whether the app is open is whether its bus name has an owner on the
   session bus, asked as Probes come and no more than every 2 s, so a
   Probe answers what the bus said last; 0 until it first says.
@@ -1048,6 +1052,9 @@ call = true
   `<interface>:<controller>:<call_id>:<MAC>:<name>`: the caller's
   controller entity ID and the call's ID in 16 hex digits each, the MAC
   its frames came from in 12, then the caller's name, which may hold `:`.
+  The platform data's `avb-ring-flags`, a byte, gives the octet after the
+  Ring's name (bit 0 sound alone, bit 1 the caller permits a preview), 0
+  where the Ring has none; apps that don't know the key pass over it.
   The journal says each.
 - **Limits:** a Ring sent again within 30 s, as when its response was
   lost, gets SUCCESS and wakes nothing more. A new call sooner than 2 s

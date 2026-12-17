@@ -37,6 +37,10 @@ pub const ACTION: &str = "avb-connected";
 /// The action an app is asked for as a call rings, with the call.
 pub const CALL_ACTION: &str = "avb-call";
 
+/// The platform data key that gives a ring's flags, a byte
+/// (`atdecc::call::RingFlags`), which apps that don't know it pass over.
+pub const RING_FLAGS: &str = "avb-ring-flags";
+
 /// What an input wakes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Wake {
@@ -63,7 +67,7 @@ impl Wake {
     pub fn command(&self) -> (&'static str, Vec<String>) {
         let strings = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect();
         match self {
-            Wake::DBus(name) => ("busctl", activate(name, ACTION, None)),
+            Wake::DBus(name) => ("busctl", activate(name, ACTION, None, &[])),
             Wake::Unit(unit) => (
                 "systemctl",
                 strings(&["--user", "start", "--no-block", unit]),
@@ -75,7 +79,12 @@ impl Wake {
 /// busctl's arguments asking the app owning `name` for `action`, with
 /// `parameter` as its one string where given. `--` ends the options, so
 /// no argument after it is taken for one.
-fn activate(name: &str, action: &str, parameter: Option<&str>) -> Vec<String> {
+fn activate(
+    name: &str,
+    action: &str,
+    parameter: Option<&str>,
+    platform_data: &[(&str, u8)],
+) -> Vec<String> {
     let mut args = [
         "--user",
         "--timeout=5",
@@ -94,7 +103,10 @@ fn activate(name: &str, action: &str, parameter: Option<&str>) -> Vec<String> {
         Some(parameter) => args.extend(["1".into(), "s".into(), parameter.to_owned()]),
         None => args.push("0".into()),
     }
-    args.push("0".into());
+    args.push(platform_data.len().to_string());
+    for (key, value) in platform_data {
+        args.extend([(*key).to_owned(), "y".into(), value.to_string()]);
+    }
     args
 }
 
@@ -392,10 +404,16 @@ impl Waker {
     }
 
     /// Asks the app owning the bus name `name` for its "avb-call" action
-    /// with `parameter`, on a thread of its own, which only says a
+    /// with `parameter`, and the Ring's `ring_flags` as the platform
+    /// data's [`RING_FLAGS`], on a thread of its own, which only says a
     /// failure.
-    pub fn ring(&self, name: &str, parameter: &str, said: String) {
-        let args = activate(name, CALL_ACTION, Some(parameter));
+    pub fn ring(&self, name: &str, parameter: &str, ring_flags: u8, said: String) {
+        let args = activate(
+            name,
+            CALL_ACTION,
+            Some(parameter),
+            &[(RING_FLAGS, ring_flags)],
+        );
         self.run(Wake::DBus(name.to_owned()), "busctl", args, said);
     }
 
@@ -569,7 +587,7 @@ mod tests {
             "enp5s0:2ccf67fffe0001fc:0123456789abcdef:2ccf67000001:Kitchen: Pi"
         );
         assert_eq!(
-            activate("run.plaa", CALL_ACTION, Some("-x:y")),
+            activate("run.plaa", CALL_ACTION, Some("-x:y"), &[(RING_FLAGS, 2)]),
             [
                 "--user",
                 "--timeout=5",
@@ -584,7 +602,10 @@ mod tests {
                 "1",
                 "s",
                 "-x:y",
-                "0"
+                "1",
+                "avb-ring-flags",
+                "y",
+                "2"
             ]
         );
     }

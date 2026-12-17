@@ -140,7 +140,11 @@ pub fn configure(
             let (call, withdraw) = match call {
                 CallOffer::Keep => (None, None),
                 _ if !knows(&status, "call") => (None, None),
-                CallOffer::Offer { name, wake } => (Some(Some((name, wake))), None),
+                CallOffer::Offer {
+                    name,
+                    wake,
+                    previews,
+                } => (Some(Some((name, wake, previews))), None),
                 CallOffer::Off => (Some(None), None),
                 CallOffer::Withdraw { wake } => (None, Some(wake)),
             };
@@ -177,15 +181,18 @@ pub fn configure(
                 {
                     entity.set_call(None);
                 }
-                if let Some(call) = &call {
-                    let call = call
+                if let Some(offer) = &call {
+                    let call = offer
                         .as_ref()
-                        .map(|(name, wake)| (name.as_str(), wake.as_str()));
+                        .map(|(name, wake, _)| (name.as_str(), wake.as_str()));
                     let had_output = entity
                         .streams
                         .iter()
                         .any(|stream| stream.call && stream.direction == Direction::Out);
                     entity.set_call(call);
+                    if let (Some(taken), Some((_, _, previews))) = (entity.call.as_mut(), offer) {
+                        taken.previews = *previews;
+                    }
                     // A new Call output starts silent: the microphone goes
                     // out only in a call, which unmutes it.
                     if call.is_some() && !had_output {

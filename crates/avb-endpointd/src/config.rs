@@ -795,10 +795,10 @@ pub struct EndpointConfig {
 
 /// How an entity takes calls between computers, written
 /// `call = { name = "...", wake = "dbus:<bus name>" }`: it answers a
-/// controller's Probe with `name` and whether the app is open, and for
-/// each new call that rings asks the app owning the bus name for its
-/// "avb-call" action with the call (see `atdecc::call`). Off when left
-/// out.
+/// controller's Probe with `name`, whether the app is open and whether
+/// it `previews` calls, and for each new call that rings asks the app
+/// owning the bus name for its "avb-call" action with the call (see
+/// `atdecc::call`). Off when left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallConfig {
     /// The name callers see: at most 64 octets of UTF-8, with no control
@@ -807,6 +807,10 @@ pub struct CallConfig {
     /// The app that shows calls, `"dbus:<bus name>"`, as a stream's
     /// `wake` names one; a unit can't be given the call.
     pub wake: String,
+    /// Whether that app supports call preview (AV Calling §4.8), which
+    /// Probe answers say; only an app that does sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previews: bool,
     /// Its settings this version doesn't know, written back as they were.
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -1104,6 +1108,7 @@ impl EndpointConfig {
         let wanted = call.map(|(name, wake)| CallConfig {
             name: name.trim().to_owned(),
             wake: wake.to_owned(),
+            previews: self.call.as_ref().is_some_and(|kept| kept.previews),
             unknown: self
                 .call
                 .as_ref()
@@ -2409,6 +2414,28 @@ mod tests {
         assert!(entity.streams.iter().all(|stream| stream.wake.is_none()));
     }
 
+    /// `previews` is read where an app wrote it, false where it didn't, written only when true, and kept as the name or wake change.
+    #[test]
+    fn previews_come_from_the_file_and_stay_through_set_call() {
+        let older: CallConfig =
+            toml::from_str("name = \"Desk\"\nwake = \"dbus:run.foon\"").expect("reads");
+        assert!(!older.previews);
+        assert!(
+            !toml::to_string(&older)
+                .expect("writes")
+                .contains("previews")
+        );
+        let mut entity = EndpointConfig::default_entity("Desktop", DEFAULT_INSTANCE);
+        entity.set_call(Some(("Desk", "dbus:run.foon")));
+        entity.call.as_mut().expect("takes calls").previews = true;
+        let text = toml::to_string(&entity).expect("writes");
+        assert!(text.contains("previews = true"), "{text}");
+        let again: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(again, entity);
+        assert!(entity.set_call(Some(("Studio", "dbus:run.foon"))));
+        assert!(entity.call.as_ref().is_some_and(|call| call.previews));
+    }
+
     /// An entity takes calls as `call` says, written and read again the
     /// same; setting the same again changes nothing.
     #[test]
@@ -2425,6 +2452,7 @@ mod tests {
             Some(CallConfig {
                 name: "Studio desk".into(),
                 wake: "dbus:run.plaa".into(),
+                previews: false,
                 unknown: Unknown::default(),
             })
         );

@@ -15,7 +15,9 @@ use std::process::exit;
 use std::time::{Duration, Instant};
 
 use atdecc::aecp::{AecpMessageType, VendorUniquePdu};
-use atdecc::call::{self, CallFlags, CallMessage, CallMessageType, CallStatus, ProbeAnswer, Ring};
+use atdecc::call::{
+    self, CallFlags, CallMessage, CallMessageType, CallStatus, ProbeAnswer, Ring, RingFlags,
+};
 use atdecc::{EntityId, MacAddress};
 use avb_net::Socket;
 
@@ -77,8 +79,12 @@ impl Caller {
         if let Ok(name) = std::str::from_utf8(name) {
             // As the codec writes a name it allows.
             let mut encoded = [0; Ring::MAX_LEN];
-            if let Ok(length) = (Ring { name }).encode(&mut encoded) {
-                assert_eq!(&encoded[..length], &fields[..]);
+            let ring = Ring {
+                name,
+                flags: RingFlags::empty(),
+            };
+            if let Ok(length) = ring.encode(&mut encoded) {
+                assert_eq!(&encoded[..length - 1], &fields[..]);
             }
         }
         let message = CallMessage {

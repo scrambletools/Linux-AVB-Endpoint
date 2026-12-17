@@ -117,8 +117,14 @@ pub enum VideoOutput {
 pub enum CallOffer {
     /// What the daemon's settings say already.
     Keep,
-    /// Calls taken as `name`, a ring waking `wake` (`dbus:` and a name).
-    Offer { name: String, wake: String },
+    /// Calls taken as `name`, a ring waking `wake` (`dbus:` and a name),
+    /// whose app supports call preview where `previews`, which Probe
+    /// answers then say.
+    Offer {
+        name: String,
+        wake: String,
+        previews: bool,
+    },
     /// None.
     Off,
     /// None, where a ring wakes `wake` now: an app giving up the calls it

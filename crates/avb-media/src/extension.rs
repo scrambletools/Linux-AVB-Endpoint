@@ -8,6 +8,7 @@
 use std::any::Any;
 use std::time::Duration;
 
+use atdecc::call::RingFlags;
 use atdecc::controller::Controller;
 use atdecc::stream_format::StreamFormat;
 use atdecc::{EntityId, MacAddress};
@@ -16,13 +17,15 @@ use atdecc::{EntityId, MacAddress};
 pub type End = (EntityId, u16);
 
 /// A ring this computer's entity answered, on a Mac: who rings, from
-/// which address, the call's number and the name it rings as.
+/// which address, the call's number, the name it rings as and what its
+/// Ring says of the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ringing {
     pub caller: EntityId,
     pub mac: MacAddress,
     pub call: u64,
     pub name: String,
+    pub flags: RingFlags,
 }
 
 /// A call under way at this end, which this computer's call streams
@@ -38,6 +41,11 @@ pub struct LiveCall {
 pub trait Extension: Send {
     /// Once, as the thread starts.
     fn start(&mut self, cx: &mut Context<'_>);
+
+    /// Whether it supports call preview (AV Calling §4.8), which on a Mac this computer's entity says in its Probe answers; asked once, before [`start`](Self::start).
+    fn previews(&self) -> bool {
+        false
+    }
 
     /// A control frame heard: whether it was the extension's, which the
     /// controller then does not see.

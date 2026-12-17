@@ -340,7 +340,17 @@ pub(crate) fn start(
     #[cfg(target_os = "macos")]
     if let Some(call_name) = &config.call_name {
         let name = crate::computer_name();
-        match crate::own::Running::start(&config.interface, &name, call_name, sender.clone()) {
+        let previews = runtime
+            .extension
+            .as_ref()
+            .is_some_and(|extension| extension.previews());
+        match crate::own::Running::start(
+            &config.interface,
+            &name,
+            call_name,
+            previews,
+            sender.clone(),
+        ) {
             Ok(own) => runtime.own = Some(own),
             Err(error) => eprintln!("plaa: no entity of plaa's on {}: {error}", config.interface),
         }
@@ -630,12 +640,14 @@ impl Runtime {
                 source,
                 call_id,
                 name,
+                flags,
             }) => {
                 let ringing = crate::extension::Ringing {
                     caller: controller,
                     mac: source,
                     call: call_id,
                     name,
+                    flags,
                 };
                 self.with_extension(|extension, cx| extension.rung(cx, ringing));
             }
