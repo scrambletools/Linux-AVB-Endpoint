@@ -4,6 +4,24 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.7.4] (2026-12-17)
+
+0.7.3 put each H.264 picture's 90 kHz capture time in `h264_timestamp`.
+Released apps on avb-stream before 0.7.1, such as foon 0.7.0 and plaa
+0.8.0, take that field for the presentation time, so they mistimed
+every H.264 picture from a 0.7.3 camera. This release sends what 0.7.2
+sent and keeps the rest of 0.7.3.
+
+### Fixes
+
+- A camera's H.264 carries no `h264_timestamp` again, as in 0.7.2. The
+  90 kHz capture time (BV-12) comes back once the released apps read
+  the AVTP time alone.
+- avb-media: an app's H.264 carries its presentation time in
+  `h264_timestamp` again, as in 0.7.2.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.7.3...avb-endpointd-v0.7.4
+
 ## [0.7.3] (2026-12-17)
 
 Fixes from an audit against the Basic Video profile. A camera's coded
