@@ -847,13 +847,19 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   picture from the camera's raw YUYV, or by decoding its MJPEG, scaled to
   fit 1280x720 with black bars where the shape differs. The quality of
   coded pictures follows what the reservation carries.
-- **Timing:** each picture is due at its V4L2 capture time plus the max
-  transit time (50 ms) plus `video_lag_ns`, which `set_video_lag` sets in
-  place, as a call app does for lip sync.
+- **Timing:** each coded picture's last frame goes to the MAC by its
+  offset after its V4L2 capture time, and it's due the max transit time
+  (50 ms) after that. The offset is `video_lag_ns`, which a call app sets
+  for lip sync, or one picture's time plus the time from capture to coded
+  where that's later. A stream allows the most coding time the stream
+  before it took, or 40 ms before one has run, and keeps its offset while
+  it runs: a change to `video_lag_ns` starts it again. The VIDEO_CLUSTERs
+  state the offset (Basic Video BV-15, BV-40, BV-41). H.264 carries each
+  picture's capture time as its 90 kHz `h264_timestamp` (BV-12).
 - **What doesn't fit:** a picture that needs more frames than the
-  reservation carries in a picture's time, or that comes while the last
-  is still going, is left out and counted. After one, H.264 waits for the
-  next key picture.
+  reservation carries in a picture's time, or whose last frame would go
+  after its offset, is left out whole and counted. After one, H.264 waits
+  for the next key picture.
 - **No wake:** an output sending a camera wakes no app.
 - **One format for all:** while the output streams to anyone it keeps
   its format, refusing another (Milan, 5.4.2.7), and a new listener

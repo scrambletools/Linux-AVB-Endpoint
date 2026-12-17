@@ -50,6 +50,8 @@ const HEADER: usize = 24;
 const H264_HEADER: usize = 4;
 /// How long a probe streams H.264 at most, looking for its sequence parameter set.
 const PROBE_LONGEST: Duration = Duration::from_secs(2);
+/// From a picture's capture to its being coded, before a run has measured it: past what USB cameras and coding take, as a picture left out costs more than a later one.
+pub const CODING_GUESS: Duration = Duration::from_millis(40);
 
 /// A camera as an output sends it: its modes, and the H.264 modes calls take, largest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,15 +145,21 @@ fn capped(mode: Mode) -> Mode {
     }
 }
 
-/// The VIDEO_CLUSTERs of an output sending `camera` in `current`, H.264 at `h264_size`: MJPEG's sizes offered and H.264's, each at the rate its mode makes, `lag` after the transit time; and raw video's, which goes to the MAC [`raw::SEND_DELAY`] and `lag` after its capture.
+/// How long after its capture a coded picture's last frame goes at the latest: `lag` where that's later than `coding` and one picture's time at `rate`, so each picture is coded and sent in time (Basic Video BV-15, BV-40).
+pub fn offset(lag: Duration, rate: u32, coding: Duration) -> Duration {
+    lag.max(Duration::from_secs(1) / rate.clamp(1, MOST_RATE) + coding)
+}
+
+/// The VIDEO_CLUSTERs of an output sending `camera` in `current`, H.264 at `h264_size`: MJPEG's sizes offered and H.264's, each at the rate its mode makes, its [`offset`] after the transit time; and raw video's, which goes to the MAC [`raw::SEND_DELAY`] and `lag` after its capture.
 pub fn clusters(
     camera: &Camera,
     offered: &[StreamFormat],
     current: StreamFormat,
     h264_size: Option<(u32, u32)>,
     lag: Duration,
+    coding: Duration,
 ) -> Vec<VideoCluster> {
-    let latency = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
+    let latency = |rate| u32::try_from(offset(lag, rate, coding).as_nanos()).unwrap_or(u32::MAX);
     let rate_of = |format: StreamFormat, size| {
         plan(format, camera, size).map_or(MOST_RATE, |plan| plan.mode().rate)
     };
@@ -177,7 +185,7 @@ pub fn clusters(
             VideoClusterFormat::MJPEG,
             sizes,
             vec![rate],
-            latency,
+            latency(rate),
         ));
     }
     if offered.contains(&cvf::h264_format()) && !camera.h264.is_empty() {
@@ -195,7 +203,7 @@ pub fn clusters(
                 VideoClusterFormat::H264,
                 sizes.into_iter().map(pixels).collect(),
                 vec![rate],
-                latency,
+                latency(rate),
             )
             .at(pixels(size), rate),
         );
@@ -437,6 +445,8 @@ pub struct Target {
     pub format: StreamFormat,
     /// H.264's picture size, as its VIDEO_CLUSTER says.
     pub h264_size: Option<(u32, u32)>,
+    /// How much later than captured and carried its pictures go at the least, `video_lag_ns`: a change starts the stream again.
+    pub lag: Duration,
 }
 
 impl Target {
@@ -464,17 +474,30 @@ pub struct Shared {
     pictures: AtomicU64,
     dropped: AtomicU64,
     encoded: AtomicBool,
-    lag_ns: AtomicU64,
+    /// The capture-to-coded time the running stream allows, from the last run's measure; and the most this run has taken.
+    coding_ns: AtomicU64,
+    measured_ns: AtomicU64,
     mode: Mutex<String>,
     error: Mutex<Option<String>>,
     profile: Mutex<Option<[u8; 3]>>,
 }
 
 impl Shared {
-    /// How much later than captured and carried its pictures are due.
-    pub fn set_lag(&self, lag: Duration) {
-        let nanos = u64::try_from(lag.as_nanos()).unwrap_or(u64::MAX);
-        self.lag_ns.store(nanos, Ordering::Relaxed);
+    /// The capture-to-coded time its stream allows, which [`offset`] adds to a picture's time; a guess before any run measures it.
+    pub fn coding(&self) -> Duration {
+        match self.coding_ns.load(Ordering::Relaxed) {
+            0 => CODING_GUESS,
+            nanos => Duration::from_nanos(nanos),
+        }
+    }
+
+    /// A stream starting allows the most the last run measured, keeping it for the stream.
+    fn start_run(&self) -> Duration {
+        let measured = self.measured_ns.swap(0, Ordering::Relaxed);
+        if measured > 0 {
+            self.coding_ns.store(measured, Ordering::Relaxed);
+        }
+        self.coding()
     }
 
     pub fn state(&self) -> &'static str {
@@ -530,6 +553,10 @@ impl Shared {
 struct Picture {
     payloads: Vec<Vec<u8>>,
     due: u32,
+    /// When its last frame goes at the latest on the monotonic clock, its presentation time less the transit time (BV-40); and RFC 6184's timestamp of its capture.
+    deadline: Duration,
+    h264_timestamp: u32,
+    key: bool,
     codec: Codec,
     /// Raw video's lines, and when its first frame goes on the monotonic clock: it has no payloads.
     raw: Option<(Vec<u8>, Duration)>,
@@ -650,7 +677,8 @@ fn capture(
         };
         shared.set_error(None);
         shared.set_mode(plan.mode().to_string());
-        let mut coding = Coding::new(plan, target, stream.bytes_per_line as usize);
+        let allowed = shared.start_run();
+        let mut coding = Coding::new(plan, target, stream.bytes_per_line as usize, allowed);
         shared.encoded.store(
             coding.raw || !matches!(plan, Plan::H264(_) | Plan::Jpeg(_)),
             Ordering::Relaxed,
@@ -720,6 +748,8 @@ struct Coding {
     room: usize,
     budget: usize,
     transit: Duration,
+    lag: Duration,
+    offset: Duration,
     parameters: Parameters,
     encoder: Encoder,
     passes: Option<bool>,
@@ -732,7 +762,7 @@ struct Coding {
 }
 
 impl Coding {
-    fn new(plan: Plan, target: &Target, stride: usize) -> Self {
+    fn new(plan: Plan, target: &Target, stride: usize, coding: Duration) -> Self {
         let size = cvf::video_format(target.format)
             .and_then(|video| video.size)
             .or_else(|| raw::size(target.format))
@@ -749,6 +779,8 @@ impl Coding {
             room: FRAME - header,
             budget: target.frames_per_picture(plan.mode().rate),
             transit: Duration::from_nanos(u64::from(target.transit_ns)),
+            lag: target.lag,
+            offset: offset(target.lag, plan.mode().rate, coding),
             parameters: Parameters::default(),
             encoder: Encoder::new(QUALITY),
             passes: None,
@@ -777,7 +809,6 @@ impl Coding {
             return None;
         }
         self.last = Some(captured);
-        let lag = Duration::from_nanos(shared.lag_ns.load(Ordering::Relaxed));
         if self.raw {
             let planes = match self.plan {
                 Plan::H264(_) => return None,
@@ -791,20 +822,27 @@ impl Coding {
             return Some(Picture {
                 payloads: Vec::new(),
                 due: 0,
+                deadline: Duration::ZERO,
+                h264_timestamp: 0,
+                key: true,
                 codec: Codec::Mjpeg,
-                raw: Some((lines, captured + raw::SEND_DELAY + lag)),
+                raw: Some((lines, captured + raw::SEND_DELAY + self.lag)),
             });
         }
-        let due =
-            captured.as_nanos() as i64 + clock.offset() + (self.transit + lag).as_nanos() as i64;
+        let due = captured.as_nanos() as i64
+            + clock.offset()
+            + (self.transit + self.offset).as_nanos() as i64;
+        let mut key = true;
         let (codec, payloads) = match self.plan {
             Plan::H264(_) => {
                 let unit = self.parameters.unit(data)?;
-                if let Some(said) = h264::nal_units(&unit).into_iter().find_map(profile)
+                let units = h264::nal_units(&unit);
+                if let Some(said) = units.iter().copied().find_map(profile)
                     && let Ok(mut held) = shared.profile.lock()
                 {
                     *held = Some(said);
                 }
+                key = units.iter().any(|nal| nal[0] & 0x1f == 5);
                 (Codec::H264, h264::packetize(&unit, self.room))
             }
             Plan::Jpeg(mode) => {
@@ -835,9 +873,15 @@ impl Coding {
             self.lost();
             return None;
         }
+        let coded = avb_net::clock::monotonic_now().saturating_sub(captured);
+        let coded = u64::try_from(coded.as_nanos()).unwrap_or(u64::MAX);
+        shared.measured_ns.fetch_max(coded, Ordering::Relaxed);
         Some(Picture {
             payloads,
             due: due as u32,
+            deadline: captured + self.offset,
+            h264_timestamp: cvf::h264_timestamp(u64::try_from(captured.as_nanos()).unwrap_or(0)),
+            key,
             codec,
             raw: None,
         })
@@ -882,7 +926,9 @@ fn send(
     let mut frame = Vec::with_capacity(18 + FRAME);
     let mut avtpdu = Vec::with_capacity(FRAME);
     let mut sequence = 0u8;
-    let mut next = Instant::now();
+    let mut next = Duration::ZERO;
+    // After an H.264 picture is left out, those that follow wait for a key picture.
+    let mut keyless = false;
     let spacing = target.spacing();
     let mut packer = rvf::raw_format(target.format)
         .and_then(|format| Packer::new(target.stream_id, format, target.transit_ns));
@@ -917,6 +963,16 @@ fn send(
             continue;
         }
         let last = picture.payloads.len().saturating_sub(1);
+        let now = avb_net::clock::monotonic_now();
+        next = next.max(now);
+        // A picture whose last frame would go after its deadline is left out whole (BV-40).
+        if (keyless && !picture.key) || next + spacing * last as u32 > picture.deadline {
+            keyless = picture.codec == Codec::H264;
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        keyless = false;
+        let h264_timestamp = (picture.codec == Codec::H264).then_some(picture.h264_timestamp);
         for (at, payload) in picture.payloads.iter().enumerate() {
             cvf::build(
                 &mut avtpdu,
@@ -925,7 +981,7 @@ fn send(
                     sequence,
                     timestamp: cvf::carries_time(picture.codec, payload, at == last)
                         .then_some(picture.due),
-                    h264_timestamp: None,
+                    h264_timestamp,
                     codec: picture.codec,
                     marker: at == last,
                     payload,
@@ -938,11 +994,8 @@ fn send(
             frame.extend_from_slice(&tag.to_be_bytes());
             frame.extend_from_slice(&0x22f0u16.to_be_bytes());
             frame.extend_from_slice(&avtpdu);
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            }
-            next = next.max(now) + spacing;
+            std::thread::sleep(next.saturating_sub(avb_net::clock::monotonic_now()));
+            next += spacing;
             if sender.send(&frame).is_err() {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -1215,8 +1268,14 @@ mod tests {
             transit_ns: 50_000_000,
             format: raw,
             h264_size: None,
+            lag: Duration::ZERO,
         };
-        let mut coding = Coding::new(Plan::Raw(mode(v4l2::YUYV, 640, 480, 30)), &target, 1280);
+        let mut coding = Coding::new(
+            Plan::Raw(mode(v4l2::YUYV, 640, 480, 30)),
+            &target,
+            1280,
+            CODING_GUESS,
+        );
         assert!(coding.raw);
         let yuyv = [16u8, 128].repeat(640 * 480);
         let clock = MediaClock::monotonic();
@@ -1262,7 +1321,15 @@ mod tests {
         let camera = ready(c200());
         let offered = offers(&camera);
         let lag = Duration::from_millis(12);
-        let clusters = clusters(&camera, &offered, offered[0], Some((1280, 720)), lag);
+        let coding = Duration::from_millis(20);
+        let clusters = clusters(
+            &camera,
+            &offered,
+            offered[0],
+            Some((1280, 720)),
+            lag,
+            coding,
+        );
         assert_eq!(clusters.len(), 3);
         assert_eq!(
             (clusters[2].format, clusters[2].sizes.as_slice()),
@@ -1273,8 +1340,19 @@ mod tests {
         assert_eq!(clusters[0].sizes, [(1280, 720), (1920, 1080)]);
         assert_eq!(
             (clusters[0].current_rate, clusters[0].path_latency),
-            (30, 12_000_000)
+            (30, 53_333_333),
+            "a picture's time and its coding, being later than the lag"
         );
+        let late = Duration::from_millis(100);
+        let later = super::clusters(
+            &camera,
+            &offered,
+            offered[0],
+            Some((1280, 720)),
+            late,
+            coding,
+        );
+        assert_eq!(later[0].path_latency, 100_000_000);
         assert_eq!(clusters[1].format, VideoClusterFormat::H264);
         assert_eq!(clusters[1].sizes, [(1920, 1080), (1280, 720)]);
         assert_eq!(clusters[1].current_size, (1280, 720));
@@ -1285,7 +1363,14 @@ mod tests {
     }
 
     fn clusters_of(camera: &Camera, format: StreamFormat) -> Vec<VideoCluster> {
-        clusters(camera, &[format], format, None, Duration::ZERO)
+        clusters(
+            camera,
+            &[format],
+            format,
+            None,
+            Duration::ZERO,
+            CODING_GUESS,
+        )
     }
 
     /// A camera that sends faster than 30 a second is asked for 30, and MJPEG skips pictures that come too soon.
@@ -1403,6 +1488,7 @@ mod tests {
             transit_ns: 50_000_000,
             format: cvf::mjpeg_format(1, 1280, 720),
             h264_size: None,
+            lag: Duration::ZERO,
         };
         assert_eq!(target.frames_per_picture(30), 133);
         assert_eq!(target.spacing(), Duration::from_micros(250));
@@ -1411,7 +1497,12 @@ mod tests {
             ..target.clone()
         };
         assert_eq!(doubled.frames_per_picture(15), 532);
-        let mut coding = Coding::new(Plan::Raw(mode(v4l2::YUYV, 640, 480, 30)), &target, 1280);
+        let mut coding = Coding::new(
+            Plan::Raw(mode(v4l2::YUYV, 640, 480, 30)),
+            &target,
+            1280,
+            CODING_GUESS,
+        );
         let planes = Planes::black(640, 480);
         let payloads = coding.code(&planes).expect("codes");
         assert!(payloads.len() <= 133);
@@ -1420,6 +1511,56 @@ mod tests {
                 .iter()
                 .all(|payload| payload.len() <= FRAME - HEADER)
         );
+    }
+
+    /// A coded picture's last frame goes by one picture's time and the coding time after its capture, or `video_lag_ns` where later, and it's due the transit time after that; a run allows the most coding time the run before took (BV-15, BV-40).
+    #[test]
+    fn a_picture_goes_by_its_offset() {
+        let target = Target {
+            interface: "enp5s0".into(),
+            source: MacAddress([2, 0, 0, 0, 0, 1]),
+            destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0xb6]),
+            stream_id: 1,
+            vlan: 2,
+            pcp: 2,
+            interval_frames: 1,
+            transit_ns: 50_000_000,
+            format: cvf::mjpeg_format(1, 640, 480),
+            h264_size: None,
+            lag: Duration::ZERO,
+        };
+        let shared = Shared::default();
+        assert_eq!(shared.start_run(), CODING_GUESS, "nothing measured yet");
+        let plan = Plan::Raw(mode(v4l2::YUYV, 640, 480, 30));
+        let mut coding = Coding::new(plan, &target, 1280, shared.coding());
+        let yuyv = [16u8, 128].repeat(640 * 480);
+        let clock = MediaClock::monotonic();
+        let captured = avb_net::clock::monotonic_now();
+        let picture = coding
+            .picture(&yuyv, captured, &clock, &shared)
+            .expect("a picture");
+        let offset = Duration::from_secs(1) / 30 + CODING_GUESS;
+        assert_eq!(picture.deadline, captured + offset);
+        let due = captured + offset + Duration::from_millis(50);
+        assert_eq!(picture.due, due.as_nanos() as u32);
+        assert!(shared.measured_ns.load(Ordering::Relaxed) > 0);
+        let measured = Duration::from_nanos(shared.measured_ns.load(Ordering::Relaxed));
+        assert_eq!(
+            shared.start_run(),
+            measured,
+            "the next run allows what this one took"
+        );
+        let later = Target {
+            lag: Duration::from_millis(200),
+            ..target
+        };
+        let coding = Coding::new(plan, &later, 1280, Duration::from_millis(20));
+        assert_eq!(
+            coding.offset,
+            Duration::from_millis(200),
+            "video_lag_ns, being later"
+        );
+        assert_eq!(cvf::h264_timestamp(1_000_000_000), 90_000);
     }
 
     /// The self view shows each picture as a listener decodes it, and none that lost a frame.

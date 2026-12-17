@@ -498,8 +498,9 @@ struct OutputState {
     given_up: [Option<Duration>; GENERATIONS as usize],
     /// In AVB Lite, where its copies go and whom it refuses.
     lite: LiteTalker,
-    /// The capture lag its AUDIO_CLUSTER last stated, in ns.
+    /// The capture lag its AUDIO_CLUSTER last stated, in ns; and the capture-to-coded time its camera's VIDEO_CLUSTERs last allowed.
     stated_latency: Option<u32>,
+    stated_coding: Option<Duration>,
     /// For a video output, the listeners ready for its stream, which its
     /// app sends while there are any; and whether a bridge said it can't
     /// carry the stream to one.
@@ -1265,6 +1266,7 @@ impl Endpoint {
                     model.current_format,
                     None,
                     lag,
+                    crate::capture::CODING_GUESS,
                 ),
                 None => {
                     let mut clusters = video::clusters(&model.formats, false);
@@ -1637,14 +1639,29 @@ impl Endpoint {
         let Some(model) = self.entity.model().outputs.get(usize::from(at)) else {
             return;
         };
+        let coding = self.outputs[usize::from(at)].capture_shared.coding();
         let clusters = crate::capture::clusters(
             &camera,
             &model.formats,
             model.current_format,
             self.h264_size(at),
             lag,
+            coding,
         );
         self.entity.set_video_clusters(false, at, clusters);
+        self.outputs[usize::from(at)].stated_coding = Some(coding);
+    }
+
+    /// Restates a camera output's clusters where its stream started allowing another capture-to-coded time.
+    fn state_camera_offsets(&mut self) {
+        for at in 0..self.outputs.len() {
+            let output = &self.outputs[at];
+            if output.capture.is_some()
+                && output.stated_coding != Some(output.capture_shared.coding())
+            {
+                self.refresh_camera_clusters(at as u16);
+            }
+        }
     }
 
     /// The size its video output sends H.264 at, as its cluster says.
@@ -4308,12 +4325,10 @@ impl Runtime {
         };
         self.make_self_view(out);
         let config = self.endpoints[out.0].out_config(out.1);
-        let lag = Duration::from_nanos(config.video_lag_ns.unwrap_or(0));
         let on = !config.muted && self.output(out).app_ready > 0;
         let wanted = if on { self.capture_target(out) } else { None };
         let name = self.out_name(out);
         let output = self.output_mut(out);
-        output.capture_shared.set_lag(lag);
         let running = output
             .capture
             .as_ref()
@@ -4418,6 +4433,7 @@ impl Runtime {
                 .unwrap_or(video::OUTPUT_TRANSIT),
             format,
             h264_size: endpoint.h264_size(out.1),
+            lag: Duration::from_nanos(endpoint.out_config(out.1).video_lag_ns.unwrap_or(0)),
         })
     }
 
@@ -5341,6 +5357,7 @@ impl Runtime {
             }
             for endpoint in &mut self.endpoints {
                 endpoint.state_call_latency();
+                endpoint.state_camera_offsets();
             }
             self.update_lite_status();
         }

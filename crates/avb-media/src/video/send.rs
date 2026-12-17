@@ -104,6 +104,15 @@ impl Talker {
         self.offset + self.transit
     }
 
+    /// When a coded picture taken at `taken` must have its last frame sent: its offset after, its presentation time less the transit time (Basic Video BV-40); with no offset, as close to its presentation time as still crosses the network.
+    fn deadline(&self, taken: Duration) -> Duration {
+        if self.offset.is_zero() {
+            (taken + self.due_after()).saturating_sub(CROSSING)
+        } else {
+            taken + self.offset
+        }
+    }
+
     /// The time between two frames, the reservation's slots.
     fn slot(&self) -> Duration {
         self.interval / u32::from(self.interval_frames.max(1))
@@ -304,10 +313,14 @@ fn run(
         }
         let now = monotonic_now();
         packing.next = packing.next.max(now);
-        // The frames before it would take longer to go than the transit
-        // time: it is left out, and with H.264 those after it until a key
-        // picture, for the thread to catch up. One that is only late goes.
-        if packing.next > now + talker.due_after() {
+        // With an offset, a picture whose last frame would go after its deadline is left out whole, and with H.264 those after it until a key picture; with none, one whose frames before it would take longer than its time ahead.
+        let last_goes = packing.next + talker.slot() * (payloads.len().saturating_sub(1) as u32);
+        let missed = if talker.offset.is_zero() {
+            packing.next > now + talker.due_after()
+        } else {
+            last_goes > talker.deadline(picture.taken)
+        };
+        if missed {
             packing.broken = true;
             counts.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -323,6 +336,9 @@ fn run(
             taken + clock.offset() + i64::try_from(talker.due_after().as_nanos()).unwrap_or(0)
         });
         let timestamp = due.map(|due| due as u32);
+        // RFC 6184's 90 kHz time of its capture (BV-12).
+        let taken = u64::try_from(picture.taken.as_nanos()).unwrap_or(0);
+        let h264_timestamp = (codec == Codec::H264).then(|| cvf::h264_timestamp(taken));
         let mut sent_all = true;
         for (index, payload) in payloads.iter().enumerate() {
             let marker = index + 1 == payloads.len();
@@ -330,7 +346,7 @@ fn run(
                 stream_id: talker.stream_id,
                 sequence: packing.sequence,
                 timestamp: timestamp.filter(|_| cvf::carries_time(codec, payload, marker)),
-                h264_timestamp: timestamp.filter(|_| codec == Codec::H264),
+                h264_timestamp,
                 codec,
                 marker,
                 payload,
@@ -355,7 +371,7 @@ fn run(
         if sent_all {
             counts.pictures.fetch_add(1, Ordering::Relaxed);
         }
-        if monotonic_now() + CROSSING > picture.taken + talker.due_after() {
+        if monotonic_now() > talker.deadline(picture.taken) {
             counts.late.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -604,6 +620,19 @@ mod tests {
             raw_offset(Duration::from_millis(55)),
             Duration::from_millis(55)
         );
+    }
+
+    /// With an offset, a coded picture's last frame goes by it (BV-40); without one, by its presentation time less what crossing takes.
+    #[test]
+    fn a_coded_pictures_last_frame_goes_by_its_offset() {
+        let taken = Duration::from_secs(5);
+        let mut sent = talker(cvf::h264_format());
+        assert_eq!(
+            sent.deadline(taken),
+            taken + Duration::from_millis(50) - CROSSING
+        );
+        sent.offset = Duration::from_millis(30);
+        assert_eq!(sent.deadline(taken), taken + Duration::from_millis(30));
     }
 
     #[cfg(target_os = "linux")]
