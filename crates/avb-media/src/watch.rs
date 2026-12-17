@@ -235,6 +235,8 @@ struct Hearing {
     stream_id: u64,
     /// The reservation has been asked to listen to it.
     listening: bool,
+    /// Its talker's declaration, as the port registers it.
+    declared: Option<TalkerDeclaration>,
 }
 
 pub(crate) struct Watcher {
@@ -404,6 +406,12 @@ impl Watcher {
                         watched.declared = declared;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(hearing) = &mut self.hearing
+                    && hearing.stream_id == stream_id
+                {
+                    hearing.declared = declared;
+                }
                 if let Some(reservation) = &mut self.reservation {
                     reservation.follow(since, stream_id, declared.as_ref());
                 }
@@ -417,6 +425,7 @@ impl Watcher {
                 #[cfg(target_os = "macos")]
                 if let Some(hearing) = &mut self.hearing {
                     hearing.listening = false;
+                    hearing.declared = None;
                 }
             }
             Heard::Available => self.unavailable = false,
@@ -498,7 +507,25 @@ impl Watcher {
         self.hearing = stream_id.map(|stream_id| Hearing {
             stream_id,
             listening: false,
+            declared: None,
         });
+    }
+
+    /// The reservation of the stream plaa's own entity hears, as its entity reports it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hearing(&self) -> atdecc::entity::InputReservation {
+        let Some(hearing) = self.hearing else {
+            return atdecc::entity::InputReservation::default();
+        };
+        let declared = hearing.declared;
+        atdecc::entity::InputReservation {
+            talker_registered: declared.is_some_and(|declared| declared.failure.is_none()),
+            failure: declared
+                .and_then(|declared| declared.failure)
+                .map(|failure| (failure.code, failure.bridge_id)),
+            accumulated_latency: declared.map_or(0, |declared| declared.accumulated_latency),
+            registering: hearing.listening,
+        }
     }
 
     /// Class B's domain as the bridge declares it, else its default.
@@ -567,6 +594,7 @@ impl Watcher {
             self.talking.listeners.clear();
             if let Some(hearing) = &mut self.hearing {
                 hearing.listening = false;
+                hearing.declared = None;
             }
         }
         self.unavailable = false;

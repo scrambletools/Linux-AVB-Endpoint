@@ -517,7 +517,9 @@ mod tests {
         assert_eq!(latencies.get(video), Latency::Reading);
         let asked = [video, call, missing];
         let now = run(now, 1, &asked, &mut controller, &mut own, &mut latencies);
-        assert_eq!(latencies.get(video), Latency::Stated(Duration::ZERO));
+        // Video states a picture's time and the coding guess before an offset is set (BV-41).
+        let unstated = Latency::Stated(Duration::from_nanos(73_333_333));
+        assert_eq!(latencies.get(video), unstated);
         assert_eq!(latencies.get(call), Latency::Stated(Duration::ZERO));
         assert_eq!(latencies.get(missing), Latency::NotStated);
         own.state_video_offset(Duration::from_millis(30));
@@ -525,7 +527,7 @@ mod tests {
         let now = run(now, 1, &asked, &mut controller, &mut own, &mut latencies);
         assert_eq!(
             latencies.get(video),
-            Latency::Stated(Duration::ZERO),
+            unstated,
             "read again only every five seconds"
         );
         let now = run(now, 5, &asked, &mut controller, &mut own, &mut latencies);

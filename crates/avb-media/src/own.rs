@@ -19,15 +19,17 @@ use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::{Arc, Mutex, mpsc::Sender};
 #[cfg(target_os = "macos")]
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use atdecc::DescriptorType;
 use atdecc::avtp::subtype;
 use atdecc::entity::{
-    CallEvent, CallSettings, ClockQuality, EndpointModel, Entity, EntityEvent, Gptp, ProbedStream,
-    StreamModel, UNADDRESSED, VideoCluster, VideoClusterFormat,
+    CallEvent, CallSettings, ClockQuality, EndpointModel, Entity, EntityEvent, Gptp,
+    InputReservation, OutputReservation, ProbedStream, StreamModel, UNADDRESSED, VideoCluster,
+    VideoClusterFormat,
 };
 use atdecc::maap::{Maap, MaapEvent};
 use atdecc::stream_format::StreamFormat;
@@ -35,8 +37,10 @@ use atdecc::{ClockIdentity, EntityId, EntityModelId, Instant, MacAddress, Stream
 use avb_mrp::msrp::{Domain, TalkerDeclaration};
 use avb_stream::cvf::{self, Codec};
 use avb_stream::formats::{CLASS_B_FRAMES, aaf};
+use avb_stream::listener::ListenerStats;
 use avb_stream::media::Media;
 use avb_stream::rvf;
+use avb_stream::talker::TalkerStats;
 
 #[cfg(target_os = "macos")]
 use crate::runtime::Input;
@@ -51,8 +55,9 @@ const INSTANCE: u8 = 0x70;
 /// plaa's entity model, under Scramble Tools' MA-S block. Its revision,
 /// the last octet, goes up as the model changes, so controllers that keep
 /// models by their ID read it again: 2 to 5 were the Linux entity's
-/// audio, 6 the Mac's video, 7 its call sound beside.
-const ENTITY_MODEL: EntityModelId = EntityModelId(0x8c1f_6436_c020_0007);
+/// audio, 6 the Mac's video, 7 its call sound beside, 8 its larger MJPEG,
+/// raw video and buffer length.
+const ENTITY_MODEL: EntityModelId = EntityModelId(0x8c1f_6436_c020_0008);
 
 /// plaa's app icon, which controllers show the entity with.
 const LOGO: &[u8] = include_bytes!("../data/run.plaa.png");
@@ -158,10 +163,16 @@ const INPUT_RATES: [u32; 5] = [30, 24, 25, 50, 60];
 /// From a picture's due time to its showing: one 60 Hz refresh, as foon's call sync counts it.
 const SHOWING_NS: u32 = 16_666_667;
 
-/// What an output's cluster of `format` states for pictures sent `offset` after their capture: a raw one's first frame goes at least [`RAW_DELAY`](crate::video::send::RAW_DELAY) after (BV-41, BV-52).
+/// What coded video states before the app gives its offset: one picture's time and 40 ms to code it, as the daemon guesses (BV-41).
+const UNSTATED_OFFSET: Duration =
+    Duration::from_nanos(1_000_000_000 / crate::video::send::MOST_RATE as u64 + 40_000_000);
+
+/// What an output's cluster of `format` states for pictures sent `offset` after their capture, never 0: [`UNSTATED_OFFSET`] for coded video until given one, and a raw one's first frame at least [`RAW_DELAY`](crate::video::send::RAW_DELAY) after (BV-41, BV-52).
 fn output_latency(format: VideoClusterFormat, offset: Duration) -> u32 {
     let offset = if format == VideoClusterFormat::RVF {
         crate::video::send::raw_offset(offset)
+    } else if offset.is_zero() {
+        UNSTATED_OFFSET
     } else {
         offset
     };
@@ -173,7 +184,10 @@ fn video_clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
     let (rates, latency) = if input {
         (INPUT_RATES.to_vec(), SHOWING_NS)
     } else {
-        (vec![crate::video::send::MOST_RATE], 0)
+        (
+            vec![crate::video::send::MOST_RATE],
+            output_latency(VideoClusterFormat::H264, Duration::ZERO),
+        )
     };
     let sizes: Vec<(u16, u16)> = formats
         .iter()
@@ -342,6 +356,40 @@ impl OwnOutput {
     }
 }
 
+/// What the program running the entity has it report of its streams, by their index: each output's and input's reservation, and the counters of those running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Reported {
+    pub(crate) outputs: [OutputReservation; 2],
+    pub(crate) inputs: [InputReservation; 2],
+    pub(crate) output_counters: [Option<[u32; 32]>; 2],
+    pub(crate) input_counters: [Option<[u32; 32]>; 2],
+}
+
+/// A talker's counters by their place in GET_COUNTERS, as avb-endpointd's outputs give them (Milan 1.3, 5.4.2.25).
+pub(crate) fn output_counters(stats: &TalkerStats) -> [u32; 32] {
+    let mut counters = [0; 32];
+    counters[0] = 1; // stream_start
+    counters[3] = stats.media_resets as u32;
+    counters[5] = stats.frames_sent as u32;
+    counters[7] = stats.frames_sent as u32;
+    counters
+}
+
+/// A listener's counters by their place in GET_COUNTERS, as avb-endpointd's inputs give them.
+pub(crate) fn input_counters(stats: &ListenerStats) -> [u32; 32] {
+    let mut counters = [0; 32];
+    counters[0] = stats.media_locked as u32;
+    counters[1] = stats.media_unlocked as u32;
+    counters[2] = stats.interrupted as u32;
+    counters[3] = stats.sequence_mismatches as u32;
+    counters[6] = stats.frames_received as u32;
+    counters[8] = stats.unsupported_formats as u32;
+    counters[9] = stats.late as u32;
+    counters[10] = stats.early as u32;
+    counters[11] = stats.frames_received as u32;
+    counters
+}
+
 /// plaa's entity on the interface.
 pub(crate) struct Own {
     entity: Entity,
@@ -349,6 +397,8 @@ pub(crate) struct Own {
     events: VecDeque<OwnEvent>,
     /// Each output as last told, by its index.
     outputs_told: [Option<OwnOutput>; 2],
+    /// Each input's counters as last reported, by its index.
+    input_counters: [[u32; 32]; 2],
 }
 
 impl Own {
@@ -376,6 +426,7 @@ impl Own {
                     formats: output_formats(),
                     current_format: cvf::h264_format(),
                     channels: 0,
+                    unit: 0,
                 },
                 call_stream(),
             ],
@@ -385,6 +436,7 @@ impl Own {
                     formats: input_formats(),
                     current_format: cvf::h264_format(),
                     channels: 0,
+                    unit: 0,
                 },
                 call_stream(),
             ],
@@ -405,6 +457,7 @@ impl Own {
             maap: Maap::new(mac, OwnStream::ALL.len() as u16),
             events: VecDeque::new(),
             outputs_told: [None; 2],
+            input_counters: [[0; 32]; 2],
         }
     }
 
@@ -438,6 +491,34 @@ impl Own {
         let lag = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
         self.entity
             .set_audio_latency(false, OwnStream::Call.index(), lag);
+    }
+
+    /// Reports its streams' reservations as `reported` has them, which controllers hear as they change; and with `counters`, no more than once a second, their counters.
+    pub(crate) fn report(&mut self, reported: &Reported, counters: bool) {
+        for stream in OwnStream::ALL {
+            let index = stream.index();
+            let at = usize::from(index);
+            self.entity
+                .set_output_reservation(index, reported.outputs[at]);
+            self.entity
+                .set_input_reservation(index, reported.inputs[at]);
+            if !counters {
+                continue;
+            }
+            if let Some(sent) = reported.output_counters[at] {
+                self.entity
+                    .set_counters(DescriptorType::STREAM_OUTPUT, index, sent);
+            }
+            let kept = &mut self.input_counters[at];
+            match reported.input_counters[at] {
+                Some(taken) => *kept = taken,
+                // A listener that stopped while locked unlocked as it stopped, so a controller reading the counters sees the stream gone.
+                None if kept[0] > kept[1] => kept[1] += 1,
+                None => continue,
+            }
+            self.entity
+                .set_counters(DescriptorType::STREAM_INPUT, index, *kept);
+        }
     }
 
     /// The grandmaster the port's gPTP follows, as macOS's gPTP says, or
@@ -621,6 +702,7 @@ fn call_stream() -> StreamModel {
         current_format: formats[0],
         formats,
         channels: CALL_CHANNELS,
+        unit: 0,
     }
 }
 
@@ -640,6 +722,7 @@ pub(crate) struct Running {
 struct Stated {
     video_offset: AtomicU64,
     call_lag: AtomicU64,
+    reported: Mutex<Reported>,
 }
 
 #[cfg(target_os = "macos")]
@@ -650,6 +733,7 @@ impl Stated {
         Stated {
             video_offset: AtomicU64::new(0),
             call_lag: AtomicU64::new(Self::UNKNOWN),
+            reported: Mutex::new(Reported::default()),
         }
     }
 
@@ -666,7 +750,7 @@ impl Running {
     /// The longest the thread waits for a frame, so it sees it should stop
     /// and reads the grandmaster again.
     const MOST_WAIT: Duration = Duration::from_millis(100);
-    /// How often macOS's gPTP is asked which grandmaster it follows.
+    /// How often macOS's gPTP is asked which grandmaster it follows, and the streams' counters reported.
     const GRANDMASTER_EVERY: Duration = Duration::from_secs(1);
 
     /// The entity on `interface`, named `name`, taking calls by
@@ -715,6 +799,13 @@ impl Running {
             .store(nanos(offset), Ordering::Relaxed);
         if let Some(lag) = lag {
             self.stated.call_lag.store(nanos(lag), Ordering::Relaxed);
+        }
+    }
+
+    /// Has the entity report its streams' reservations and counters as `reported` has them.
+    pub(crate) fn report(&self, reported: Reported) {
+        if let Ok(mut kept) = self.stated.reported.lock() {
+            *kept = reported;
         }
     }
 }
@@ -769,12 +860,18 @@ fn run(
         if let Ok(Some(received)) = socket.receive(&mut buffer, Some(wait)) {
             own.handle_frame(now(), received.source, &buffer[..received.length]);
         }
-        if grandmaster_at.is_none_or(|at| at.elapsed() >= Running::GRANDMASTER_EVERY) {
+        let every_second =
+            grandmaster_at.is_none_or(|at| at.elapsed() >= Running::GRANDMASTER_EVERY);
+        if every_second {
             grandmaster_at = Some(std::time::Instant::now());
             let grandmaster = clock
                 .filter(|clock| clock.locked())
                 .and_then(TimeSync::grandmaster);
             own.set_grandmaster(now(), grandmaster);
+        }
+        let reported = stated.reported.lock().map(|reported| *reported);
+        if let Ok(reported) = reported {
+            own.report(&reported, every_second);
         }
         own.handle_timeout(now());
         send(&mut own);
@@ -901,6 +998,11 @@ mod tests {
         );
         let clusters = video_clusters(&output_formats(), false);
         assert_eq!(clusters[0].sizes, [(1280, 720), (1920, 1080)]);
+        // Coded video states a picture's time and the coding guess until the app gives its offset (BV-41).
+        assert_eq!(
+            (clusters[0].path_latency, clusters[1].path_latency),
+            (73_333_333, 73_333_333)
+        );
         assert_eq!(
             (clusters[1].sizes.as_slice(), clusters[1].rates.as_slice()),
             (&[H264_SIZE][..], &[30][..])
@@ -929,6 +1031,144 @@ mod tests {
                 .iter()
                 .all(|format| input_formats().contains(format))
         );
+    }
+
+    #[test]
+    fn the_video_output_states_its_offset_and_never_0() {
+        let mut own = Own::new("en0", MAC, "Mac mini");
+        let latencies = |own: &Own| -> Vec<u32> {
+            own.entity
+                .video_clusters(false, OwnStream::Video.index())
+                .iter()
+                .map(|cluster| cluster.path_latency)
+                .collect()
+        };
+        assert_eq!(latencies(&own), [73_333_333, 73_333_333, 40_000_000]);
+        own.state_video_offset(Duration::from_millis(55));
+        assert_eq!(latencies(&own), [55_000_000, 55_000_000, 55_000_000]);
+        own.state_video_offset(Duration::ZERO);
+        assert_eq!(latencies(&own), [73_333_333, 73_333_333, 40_000_000]);
+    }
+
+    /// GET_COUNTERS for `descriptor_type` `index`, from the controller 0x1234: the 32 counters it answers.
+    fn counters(own: &mut Own, descriptor_type: DescriptorType, index: u16) -> Vec<u32> {
+        let mut payload = Vec::from(descriptor_type.0.to_be_bytes());
+        payload.extend_from_slice(&index.to_be_bytes());
+        let addressing = atdecc::aem::Addressing {
+            target: own.entity_id(),
+            controller: EntityId(0x1234),
+            sequence_id: 3,
+        };
+        let mut out = [0; 64];
+        let length = atdecc::aem::encode_command(
+            addressing,
+            atdecc::AemCommandType::GET_COUNTERS,
+            &payload,
+            &mut out,
+        )
+        .expect("the command encodes");
+        own.handle_frame(Instant::from_nanos(0), CALLER, &out[..length]);
+        let answer = std::iter::from_fn(|| own.poll_transmit())
+            .find_map(|(_, bytes)| {
+                let pdu = atdecc::AemPdu::decode(&bytes).ok()?;
+                (pdu.command_type == atdecc::AemCommandType::GET_COUNTERS && !pdu.unsolicited)
+                    .then(|| pdu.payload.to_vec())
+            })
+            .expect("answered");
+        answer[8..]
+            .chunks(4)
+            .map(|counter| u32::from_be_bytes(counter.try_into().unwrap()))
+            .collect()
+    }
+
+    /// The Call streams' counters reach controllers once a second, at avb-endpointd's places; a Call input that stops while locked counts as unlocked.
+    #[test]
+    fn it_reports_the_call_streams_counters_once_a_second() {
+        let mut own = Own::new("en0", MAC, "Mac mini");
+        let call = OwnStream::Call.index();
+        let sent = TalkerStats {
+            frames_sent: 8000,
+            ..TalkerStats::default()
+        };
+        let taken = ListenerStats {
+            media_locked: 1,
+            frames_received: 7990,
+            late: 2,
+            ..ListenerStats::default()
+        };
+        let mut reported = Reported::default();
+        reported.output_counters[usize::from(call)] = Some(output_counters(&sent));
+        reported.input_counters[usize::from(call)] = Some(input_counters(&taken));
+        own.report(&reported, false);
+        assert_eq!(
+            counters(&mut own, DescriptorType::STREAM_OUTPUT, call)[5],
+            0
+        );
+        own.report(&reported, true);
+        let output = counters(&mut own, DescriptorType::STREAM_OUTPUT, call);
+        assert_eq!((output[0], output[5], output[7]), (1, 8000, 8000));
+        let input = counters(&mut own, DescriptorType::STREAM_INPUT, call);
+        assert_eq!((input[0], input[1], input[6], input[9]), (1, 0, 7990, 2));
+        // The call ends: the input stops, unlocked once.
+        own.report(&Reported::default(), true);
+        own.report(&Reported::default(), true);
+        let input = counters(&mut own, DescriptorType::STREAM_INPUT, call);
+        assert_eq!((input[0], input[1], input[6]), (1, 1, 7990));
+    }
+
+    /// GET_STREAM_INFO for `descriptor_type` `index`, from the controller 0x1234.
+    fn stream_info(
+        own: &mut Own,
+        descriptor_type: DescriptorType,
+        index: u16,
+    ) -> atdecc::aem::StreamInfo {
+        let mut payload = Vec::from(descriptor_type.0.to_be_bytes());
+        payload.extend_from_slice(&index.to_be_bytes());
+        let addressing = atdecc::aem::Addressing {
+            target: own.entity_id(),
+            controller: EntityId(0x1234),
+            sequence_id: 4,
+        };
+        let mut out = [0; 64];
+        let length = atdecc::aem::encode_command(
+            addressing,
+            atdecc::AemCommandType::GET_STREAM_INFO,
+            &payload,
+            &mut out,
+        )
+        .expect("the command encodes");
+        own.handle_frame(Instant::from_nanos(0), CALLER, &out[..length]);
+        std::iter::from_fn(|| own.poll_transmit())
+            .find_map(|(_, bytes)| {
+                let pdu = atdecc::AemPdu::decode(&bytes).ok()?;
+                (pdu.command_type == atdecc::AemCommandType::GET_STREAM_INFO && !pdu.unsolicited)
+                    .then(|| atdecc::aem::StreamInfo::decode(pdu.payload).ok())
+                    .flatten()
+            })
+            .expect("answered")
+    }
+
+    /// Its Call output shows connected to controllers while the program running it reports a listener ready, and not once the call ends.
+    #[test]
+    fn it_reports_its_reservations() {
+        use atdecc::aem::StreamInfoFlags;
+        let mut own = Own::new("en0", MAC, "Mac mini");
+        let call = OwnStream::Call.index();
+        let connected = |own: &mut Own| {
+            stream_info(own, DescriptorType::STREAM_OUTPUT, call)
+                .flags
+                .contains(StreamInfoFlags::CONNECTED)
+        };
+        assert!(!connected(&mut own));
+        let mut reported = Reported::default();
+        reported.outputs[usize::from(call)] = OutputReservation {
+            ready_listeners: 1,
+            registering: true,
+        };
+        own.report(&reported, false);
+        assert!(connected(&mut own));
+        own.report(&Reported::default(), false);
+        assert!(!connected(&mut own));
     }
 
     #[test]

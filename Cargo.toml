@@ -13,10 +13,10 @@ readme = "README.md"
 # The protocol and stream crates, from scrambletools/avb on crates.io. A
 # git-ignored .cargo/avb-local.toml can point them at a checkout (see
 # README.md).
-atdecc = { version = "0.5.3", default-features = false }
+atdecc = { version = "0.6.0", default-features = false }
 avb-mrp = { version = "0.2.0", default-features = false }
 avb-net = { version = "0.1.7", default-features = false }
-avb-stream = "0.7.1"
+avb-stream = "0.8.0"
 avb-pipewire = { path = "crates/avb-pipewire", version = "0.5.0" }
 avb-endpointd = { path = "crates/avb-endpointd", version = "0.7.4" }
 # In its own repository, scrambletools/gptp.
@@ -27,3 +27,13 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# atdecc 0.6.0, the AVB Core entity model, is on scrambletools/avb main
+# but not yet on crates.io: until it is released, the avb crates come
+# from that commit, all four, so there is one of each. The release takes
+# this out.
+[patch.crates-io]
+atdecc = { git = "https://github.com/scrambletools/avb", rev = "af5a79c7b57bc1c8e039b848c3ae2bfa0d8efd7e" }
+avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "af5a79c7b57bc1c8e039b848c3ae2bfa0d8efd7e" }
+avb-net = { git = "https://github.com/scrambletools/avb", rev = "af5a79c7b57bc1c8e039b848c3ae2bfa0d8efd7e" }
+avb-stream = { git = "https://github.com/scrambletools/avb", rev = "af5a79c7b57bc1c8e039b848c3ae2bfa0d8efd7e" }

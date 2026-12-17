@@ -155,6 +155,21 @@ impl CallSound {
         }
     }
 
+    /// The Call output's and input's counters while each runs, by their place in GET_COUNTERS.
+    pub(crate) fn counters(&self) -> (Option<[u32; 32]>, Option<[u32; 32]>) {
+        let sent = self
+            .sending
+            .running
+            .as_ref()
+            .map(|(_, talker)| crate::own::output_counters(&talker.stats(0)));
+        let taken = self
+            .taking
+            .running
+            .as_ref()
+            .map(|(_, listener)| crate::own::input_counters(&listener.stats()));
+        (sent, taken)
+    }
+
     /// How long after its presentation time the stream taken plays, once
     /// its device said.
     pub(crate) fn playout(&self) -> Option<Duration> {

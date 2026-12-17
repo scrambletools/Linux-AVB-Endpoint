@@ -937,6 +937,9 @@ impl Runtime {
             let sending = self.call_sending();
             let taking = self.call_taking();
             changed |= self.call_sound.turn(since, sending, taking);
+            if let Some(own) = &self.own {
+                own.report(self.own_reported());
+            }
         }
         // The daemon runs this computer's streams while plaa sends or takes
         // calls.
@@ -1484,6 +1487,33 @@ impl Runtime {
             .filter_map(|stream| self.own_outputs.get(&stream))
             .map(|output| output.declaration(domain))
             .collect()
+    }
+
+    /// What plaa's own entity on a Mac reports of its streams: its outputs' reservations as declared, its Call input's as heard, and the Call streams' counters.
+    #[cfg(target_os = "macos")]
+    fn own_reported(&self) -> crate::own::Reported {
+        use crate::own::OwnStream;
+        let mut reported = crate::own::Reported::default();
+        for stream in OwnStream::ALL {
+            let declared = self
+                .own_outputs
+                .get(&stream)
+                .filter(|_| self.in_call())
+                .and_then(|output| self.watcher.talker(output.stream_id));
+            if let Some((_, ready)) = declared {
+                reported.outputs[usize::from(stream.index())] = atdecc::entity::OutputReservation {
+                    ready_listeners: u16::from(ready),
+                    registering: true,
+                };
+            }
+        }
+        let call = usize::from(OwnStream::Call.index());
+        reported.inputs[call] = self.watcher.hearing();
+        (
+            reported.output_counters[call],
+            reported.input_counters[call],
+        ) = self.call_sound.counters();
+        reported
     }
 
     /// The Call output as a call sends on it, once a listener behind the

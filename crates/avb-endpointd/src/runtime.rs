@@ -68,7 +68,7 @@ use crate::watch::{self, Watch};
 use crate::{DEVICE_MODELS, entity_id};
 
 /// The revision of every device's model, in its hash.
-const MODEL_REVISION: u8 = 8;
+const MODEL_REVISION: u8 = 9;
 /// The generic model's vendor logo, for an entity whose own model is not
 /// found: Scramble Tools' square white logo on a black circle, at 128
 /// pixels, as the entity model IDs are in Scramble Tools' block.
@@ -515,6 +515,8 @@ struct OutputState {
     self_view_tried: bool,
     /// For the Mic output, whether its running talker reads the microphone, as it does only while on.
     mic_open: bool,
+    /// For a coded video output, whether it went on at one frame each interval, as a listener's reservation failed with more (BV-60).
+    one_frame: bool,
 }
 
 /// A camera on this computer as last listed.
@@ -860,7 +862,74 @@ fn self_view_name(entity: u64, index: usize) -> String {
 /// channels and formats, in the low 24 bits. The firmware version stays
 /// out, as controllers read it again at each enumeration, so a new
 /// version of an app takes no new model.
-fn model_id(identity: &Identity, outputs: &[StreamModel], inputs: &[StreamModel]) -> EntityModelId {
+/// A stream's name as its file gives it, or "Out 1", "In 1", "Media Clock Out 1" and on, numbered among the streams of its way and kind, where it gives none.
+fn configured_name(streams: &[StreamConfig], place: usize) -> String {
+    let stream = &streams[place];
+    if !stream.name.is_empty() {
+        return stream.name.clone();
+    }
+    let number = streams[..place]
+        .iter()
+        .filter(|other| {
+            other.direction == stream.direction
+                && other.clock == stream.clock
+                && other.video == stream.video
+        })
+        .count()
+        + 1;
+    let way = if stream.direction == Direction::Out {
+        "Out"
+    } else {
+        "In"
+    };
+    if stream.clock {
+        format!("Media Clock {way} {number}")
+    } else if stream.video {
+        format!("Video {way} {number}")
+    } else {
+        format!("{way} {number}")
+    }
+}
+
+/// The in-place settings an entity held back from a change takes from `wanted`: each of its streams `held` takes those of the stream at its place in `wanted` where that is the same stream, and keeps its own where not.
+fn aligned(held: &[StreamConfig], wanted: &[StreamConfig]) -> Vec<StreamConfig> {
+    held.iter()
+        .enumerate()
+        .map(|(at, held)| match wanted.get(at) {
+            Some(wanted)
+                if wanted.direction == held.direction
+                    && wanted.name == held.name
+                    && wanted.video == held.video
+                    && wanted.clock == held.clock
+                    && wanted.call == held.call
+                    && wanted.mic_sharing == held.mic_sharing =>
+            {
+                wanted.clone()
+            }
+            _ => held.clone(),
+        })
+        .collect()
+}
+
+/// Whether a video output declared as `declared` goes on at one frame each interval, its listener's reservation having failed with none receiving it (BV-60): ready elsewhere, it keeps what it has.
+fn falls_back(declared: Option<Reservation>, state: Option<ListenerState>) -> bool {
+    state == Some(ListenerState::AskingFailed)
+        && declared.is_some_and(|declared| declared.max_interval_frames > 1)
+}
+
+/// The AUDIO_UNIT an audio stream sits on: beside an entity's video, on
+/// unit 0 with it, its Call sound and the Mic, which go with its pictures,
+/// and every other stream on unit 1 (Basic Video BV-62).
+fn audio_unit(stream: &StreamConfig, has_video: bool) -> u16 {
+    u16::from(has_video && !stream.call && !stream.mic_sharing)
+}
+
+fn model_id(
+    identity: &Identity,
+    outputs: &[StreamModel],
+    inputs: &[StreamModel],
+    clusters: &[&[atdecc::entity::VideoCluster]],
+) -> EntityModelId {
     let mut hash: u32 = 0x811c_9dc5;
     let mut take = |bytes: &[u8]| {
         for byte in bytes {
@@ -873,7 +942,9 @@ fn model_id(identity: &Identity, outputs: &[StreamModel], inputs: &[StreamModel]
     // every input is, 4 since inputs' mappings are dynamic, 5 since
     // streams' classes follow their formats, 6 since it has a logo, 7
     // since its vendor has one too, 8 since its names and logos come from
-    // its model. A class B output's formats come in another order.
+    // its model, 9 since its inputs state their buffer length and its
+    // class flags follow its formats. A class B output's formats come in
+    // another order.
     take(&[MODEL_REVISION]);
     // Each with its length, so no two models' fields run together alike.
     for field in [
@@ -892,6 +963,21 @@ fn model_id(identity: &Identity, outputs: &[StreamModel], inputs: &[StreamModel]
             for format in &stream.formats {
                 take(&format.0.to_be_bytes());
             }
+            if stream.unit != 0 {
+                take(&[0xff]);
+                take(&stream.unit.to_be_bytes());
+            }
+        }
+    }
+    // A camera's picture sizes and rates, which its modes give.
+    for cluster in clusters.iter().copied().flatten() {
+        take(&[cluster.format.0]);
+        for (width, height) in &cluster.sizes {
+            take(&width.to_be_bytes());
+            take(&height.to_be_bytes());
+        }
+        for rate in &cluster.rates {
+            take(&rate.to_be_bytes());
         }
     }
     EntityModelId(DEVICE_MODELS | u64::from(hash & 0x00ff_ffff))
@@ -1044,39 +1130,24 @@ impl Endpoint {
             places
         };
         let (out_streams, in_streams) = (place_of(Direction::Out), place_of(Direction::In));
+        let has_video = streams.iter().any(|stream| stream.video);
         // Stream k of a direction: its name, and the format chosen last,
         // with the channels it has now; a media clock's one format.
         let model = |direction: Direction, place: usize| {
             let stream = &streams[place];
             let output = direction == Direction::Out;
-            // Numbered among the streams of its way and kind.
-            let number = streams[..place]
-                .iter()
-                .filter(|other| {
-                    other.direction == direction
-                        && other.clock == stream.clock
-                        && other.video == stream.video
-                })
-                .count()
-                + 1;
-            let name = if !stream.name.is_empty() {
-                stream.name.clone()
-            } else {
-                let way = if output { "Out" } else { "In" };
-                if stream.clock {
-                    format!("Media Clock {way} {number}")
-                } else if stream.video {
-                    format!("Video {way} {number}")
-                } else {
-                    format!("{way} {number}")
-                }
-            };
+            let name = stream
+                .label
+                .clone()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| configured_name(&streams, place));
             if stream.clock {
                 return StreamModel {
                     name,
                     formats: vec![MEDIA_CLOCK],
                     current_format: MEDIA_CLOCK,
                     channels: 0,
+                    unit: 0,
                 };
             }
             if stream.video {
@@ -1093,6 +1164,7 @@ impl Endpoint {
                     formats,
                     current_format,
                     channels: 0,
+                    unit: 0,
                 };
             }
             // As many as six samples of each fit in one Ethernet frame,
@@ -1145,6 +1217,7 @@ impl Endpoint {
                 current_format,
                 formats,
                 channels,
+                unit: audio_unit(stream, has_video),
             }
         };
         let outputs: Vec<StreamModel> = out_streams
@@ -1221,11 +1294,54 @@ impl Endpoint {
                 stream.current_format = format;
             }
         }
+        // Each video stream's VIDEO_CLUSTERs: a camera's from its modes, an app's or a listener's from its formats.
+        let output_clusters: Vec<Option<Vec<atdecc::entity::VideoCluster>>> = out_streams
+            .iter()
+            .enumerate()
+            .map(|(at, &place)| {
+                let stream = &streams[place];
+                if !stream.video {
+                    return None;
+                }
+                let model = &outputs[at];
+                let lag = stream.video_lag_ns.map(std::time::Duration::from_nanos);
+                Some(match &cameras[place] {
+                    Some(camera) => crate::capture::clusters(
+                        camera,
+                        &model.formats,
+                        model.current_format,
+                        None,
+                        lag.unwrap_or_default(),
+                        crate::capture::CODING_GUESS,
+                    ),
+                    None => {
+                        let mut clusters = video::clusters(&model.formats, false);
+                        video::state_lag(&mut clusters, lag);
+                        clusters
+                    }
+                })
+            })
+            .collect();
+        let input_clusters: Vec<Option<Vec<atdecc::entity::VideoCluster>>> = in_streams
+            .iter()
+            .enumerate()
+            .map(|(at, &place)| {
+                streams[place]
+                    .video
+                    .then(|| video::clusters(&inputs[at].formats, true))
+            })
+            .collect();
+        let clusters: Vec<&[atdecc::entity::VideoCluster]> = output_clusters
+            .iter()
+            .chain(&input_clusters)
+            .flatten()
+            .map(Vec::as_slice)
+            .collect();
         let model = EndpointModel {
             entity_id: entity_id(mac, instance),
-            entity_model_id: model_id(&identity, &outputs, &inputs),
+            entity_model_id: model_id(&identity, &outputs, &inputs, &clusters),
             entity_name: config.name.clone(),
-            group_name: String::new(),
+            group_name: config.group.clone().unwrap_or_default(),
             vendor_name: identity.vendor_name,
             model_name: identity.model_name,
             firmware_version: identity.firmware_version,
@@ -1250,36 +1366,17 @@ impl Endpoint {
             .map(|index| (output_stream(mac, instance, index), UNADDRESSED))
             .collect();
         let mut entity = Entity::new(model, &addressed);
-        entity.set_call(call_settings(&config));
-        // Each video stream's VIDEO_CLUSTERs: a camera's from its modes, an app's or a listener's from its formats.
-        for (at, &place) in out_streams.iter().enumerate() {
-            let stream = &streams[place];
-            if !stream.video {
-                continue;
+        for kept in &config.names {
+            if let Some(descriptor_type) = kept.descriptor_type() {
+                entity.restore_name(descriptor_type, kept.index, &kept.name);
             }
-            let model = &entity.model().outputs[at];
-            let lag = std::time::Duration::from_nanos(stream.video_lag_ns.unwrap_or(0));
-            let clusters = match &cameras[place] {
-                Some(camera) => crate::capture::clusters(
-                    camera,
-                    &model.formats,
-                    model.current_format,
-                    None,
-                    lag,
-                    crate::capture::CODING_GUESS,
-                ),
-                None => {
-                    let mut clusters = video::clusters(&model.formats, false);
-                    video::state_lag(&mut clusters, lag);
-                    clusters
-                }
-            };
-            entity.set_video_clusters(false, at as u16, clusters);
         }
-        for (at, &place) in in_streams.iter().enumerate() {
-            if streams[place].video {
-                let clusters = video::clusters(&entity.model().inputs[at].formats, true);
-                entity.set_video_clusters(true, at as u16, clusters);
+        entity.set_call(call_settings(&config));
+        for (input, all) in [(false, output_clusters), (true, input_clusters)] {
+            for (at, clusters) in all.into_iter().enumerate() {
+                if let Some(clusters) = clusters {
+                    entity.set_video_clusters(input, at as u16, clusters);
+                }
             }
         }
         Endpoint {
@@ -1520,7 +1617,7 @@ impl Endpoint {
             self.refresh_camera_clusters(at);
             return;
         }
-        let lag = Duration::from_nanos(self.out_config(at).video_lag_ns.unwrap_or(0));
+        let lag = self.out_config(at).video_lag_ns.map(Duration::from_nanos);
         let mut clusters = self.entity.video_clusters(false, at).to_vec();
         video::state_lag(&mut clusters, lag);
         self.entity.set_video_clusters(false, at, clusters);
@@ -1680,6 +1777,13 @@ impl Endpoint {
 
     /// The frames each class B interval its video output reserves: as configured, within Basic Video's limit for a link of `link_speed` Mb/s and the stream's picture size and rate (BV-13).
     fn video_interval_frames(&self, at: u16, link_speed: u32) -> u16 {
+        if self
+            .outputs
+            .get(usize::from(at))
+            .is_some_and(|output| output.one_frame)
+        {
+            return 1;
+        }
         let asked = self.out_config(at).video_interval_frames();
         let Some(model) = self.entity.model().outputs.get(usize::from(at)) else {
             return asked;
@@ -2017,6 +2121,8 @@ pub struct Runtime {
     /// heard again: an older plaa running its own entity at the default's
     /// instance.
     held: HashMap<EntityId, Duration>,
+    /// A changed file the entities a controller locked were held back from, and those entities: it applies once none of them is locked (AVB Core §5.2).
+    locked_config: Option<(Config, Vec<EntityId>)>,
     /// When the entities begin advertising, having asked first whether
     /// another program here advertises their IDs; `None` once they have.
     begin_at: Option<Duration>,
@@ -2434,6 +2540,7 @@ impl Runtime {
             _watch: config_watch,
             touched: false,
             held: HashMap::new(),
+            locked_config: None,
             begin_at: None,
             discovery: None,
             found: Vec::new(),
@@ -2557,10 +2664,12 @@ impl Runtime {
                 self.retry_link();
                 self.release_held();
             }
-            if (look || self.touched)
-                && self.begin_at.is_none()
-                && let Some(config) = self.changed_config()
-            {
+            let changed = if (look || self.touched) && self.begin_at.is_none() {
+                self.changed_config()
+            } else {
+                None
+            };
+            if let Some(config) = changed.or_else(|| self.unlocked_config()) {
                 let file = self.file_name();
                 if self.apply(&config) {
                     log(format!("{file} changed, applied"));
@@ -2638,24 +2747,41 @@ impl Runtime {
             ..entry.clone()
         };
         let mac = self.mac;
-        // Where each endpoint goes on, by its place in the new entries.
-        let goes_on: Vec<Option<usize>> = self
+        // Where each endpoint goes on, by its place in the new entries, and
+        // whether a controller's lock holds it back from the change.
+        let places: Vec<(Option<usize>, bool)> = self
             .endpoints
             .iter()
             .map(|endpoint| {
                 let id = endpoint.entity.entity_id();
-                let held = self.config.endpoints.get(endpoint.place)?;
-                let place = instances
-                    .iter()
-                    .position(|&instance| entity_id(mac, instance) == id)?;
+                let (Some(held), Some(place)) = (
+                    self.config.endpoints.get(endpoint.place),
+                    instances
+                        .iter()
+                        .position(|&instance| entity_id(mac, instance) == id),
+                ) else {
+                    return (None, false);
+                };
                 let instance = instances[place];
                 // The default entity's pools change with the file's
                 // settings, as when cameras are turned on: it takes over
                 // from itself with the new ones.
                 let pools_same = !held.is_default || Pools::of(config) == Pools::of(&self.config);
-                (settled(&config.endpoints[place], instance) == settled(held, instance)
-                    && pools_same)
-                    .then_some(place)
+                let same = settled(&config.endpoints[place], instance) == settled(held, instance)
+                    && pools_same;
+                let locked = endpoint.entity.locked_by().is_some();
+                ((same || locked).then_some(place), !same && locked)
+            })
+            .collect();
+        let goes_on: Vec<Option<usize>> = places.iter().map(|(place, _)| *place).collect();
+        // A locked entity keeps the entry it has until let go.
+        let held_back: Vec<(usize, EndpointConfig, EntityId)> = self
+            .endpoints
+            .iter()
+            .zip(&places)
+            .filter_map(|(endpoint, (place, back))| {
+                let entry = self.config.endpoints.get(endpoint.place)?;
+                back.then_some(((*place)?, entry.clone(), endpoint.entity.entity_id()))
             })
             .collect();
         let held = &self.held;
@@ -2759,7 +2885,10 @@ impl Runtime {
                 log(format!("{}: {takes} calls", endpoint.config.name));
                 endpoint.entity.set_call(settings);
             }
-            let wanted = config.endpoints[place].stream_configs();
+            let mut wanted = config.endpoints[place].stream_configs();
+            if held_back.iter().any(|(back, _, _)| *back == place) {
+                wanted = aligned(&endpoint.streams, &wanted);
+            }
             endpoint.set_muted(&wanted, None);
             endpoint.set_least_delays(&wanted);
             endpoint.set_camera_settings(&wanted);
@@ -2813,8 +2942,33 @@ impl Runtime {
             self.maap = Some(maap);
         }
         self.config = config.clone();
+        self.locked_config = None;
+        if !held_back.is_empty() {
+            let mut ids = Vec::new();
+            for (place, entry, id) in held_back {
+                log(format!(
+                    "{}: locked by a controller; the file's change to it waits",
+                    entry.name
+                ));
+                self.config.endpoints[place] = entry;
+                ids.push(id);
+            }
+            self.locked_config = Some((config.clone(), ids));
+        }
         self.publish_rings();
         true
+    }
+
+    /// The changed file the entities a controller locked were held back from, once none of them is locked.
+    fn unlocked_config(&mut self) -> Option<Config> {
+        let (_, ids) = self.locked_config.as_ref()?;
+        let locked = self.endpoints.iter().any(|endpoint| {
+            ids.contains(&endpoint.entity.entity_id()) && endpoint.entity.locked_by().is_some()
+        });
+        if locked {
+            return None;
+        }
+        self.locked_config.take().map(|(config, _)| config)
     }
 
     /// ADP from this computer's address that this daemon did not send, as
@@ -4127,6 +4281,7 @@ impl Runtime {
                     .set_output_stream_id(at, stream_generation(stream_id, generation));
             }
         }
+        made.entity.notify_changes(&earlier.entity);
         if outputs.len() + inputs.len() > 0 {
             log(format!(
                 "{}: {} streams go on as they were",
@@ -4185,10 +4340,24 @@ impl Runtime {
         let endpoint = &self.endpoints[index];
         let model = endpoint.entity.model();
         let name = model.entity_name.clone();
-        // Each stream's format and binding, in the configured streams'
-        // order.
+        let group = Some(model.group_name.clone()).filter(|group| !group.is_empty());
+        let names: Vec<crate::config::DescriptorName> = endpoint
+            .entity
+            .descriptor_names()
+            .filter_map(|(descriptor_type, at, name)| {
+                crate::config::DescriptorName::new(descriptor_type, at, name)
+            })
+            .collect();
+        // Each stream's name, format and binding, in the configured
+        // streams' order: a name controllers gave it as its label.
         let mut streams = endpoint.streams.clone();
+        let label = |place: usize, given: Option<&StreamModel>| {
+            given
+                .map(|stream| stream.name.clone())
+                .filter(|given| *given != configured_name(&endpoint.streams, place))
+        };
         for (at, place) in endpoint.out_streams.iter().enumerate() {
+            streams[*place].label = label(*place, model.outputs.get(at));
             streams[*place].format = model
                 .outputs
                 .get(at)
@@ -4201,6 +4370,7 @@ impl Runtime {
         }
         let source = model.clock_source_input(model.clock_source);
         for (at, place) in endpoint.in_streams.iter().enumerate() {
+            streams[*place].label = label(*place, model.inputs.get(at));
             streams[*place].format = model
                 .inputs
                 .get(at)
@@ -4233,6 +4403,8 @@ impl Runtime {
         let keep = |entry: &mut EndpointConfig| {
             let before = entry.clone();
             entry.name.clone_from(&name);
+            entry.group.clone_from(&group);
+            entry.names.clone_from(&names);
             entry.keep_controller_settings(&streams, defaults);
             *entry != before
         };
@@ -5955,8 +6127,36 @@ impl Runtime {
         let ready = state.is_some_and(ListenerState::ready);
         self.ready_remotely.insert(stream_id, ready);
         if let Some(out) = self.own_talker(stream_id) {
+            self.fall_back_to_one_frame(out, state);
             self.update_talker(out);
         }
+    }
+
+    /// A coded video output declared with more than one frame each interval, whose listener's reservation failed with none receiving it, as for lack of bandwidth, declares again at one (BV-60).
+    fn fall_back_to_one_frame(&mut self, out: Out, state: Option<ListenerState>) {
+        let endpoint = &self.endpoints[out.0];
+        let coded = endpoint.out_config(out.1).is_video_output()
+            && endpoint
+                .entity
+                .model()
+                .outputs
+                .get(usize::from(out.1))
+                .is_some_and(|model| crate::raw::reservation(model.current_format).is_none());
+        let output = self.output(out);
+        if self.lite.is_some() || !coded || output.one_frame || !falls_back(output.declared, state)
+        {
+            return;
+        }
+        log(format!(
+            "{}: a listener's reservation failed, so it declares again at one frame each interval",
+            self.out_name(out)
+        ));
+        let output = self.output_mut(out);
+        output.one_frame = true;
+        output.talker = None;
+        self.withdraw_talker(out);
+        self.redeclare_changed(out);
+        self.update_capture(out);
     }
 
     /// A program sharing the port's participant asks it to declare or
@@ -6549,11 +6749,12 @@ impl Runtime {
         let mac = self.mac;
         let own = self.own_bridge_id();
         let name = self.in_name(input);
+        let stopped = self.input_stopped(input);
         let state = self.input_mut(input);
-        if state.listener.is_some() && state.listening_to != Some(stream) {
+        if state.listener.is_some() && (stopped || state.listening_to != Some(stream)) {
             state.listener = None;
         }
-        if advertised.is_some() && state.listener.is_none() {
+        if advertised.is_some() && !stopped && state.listener.is_none() {
             let mut destinations = vec![stream.destination];
             if lite && stream.destination != mac {
                 destinations.insert(0, mac);
@@ -6574,6 +6775,14 @@ impl Runtime {
                 self.camera_talker_failed(input, &why);
             }
         }
+    }
+
+    /// Whether a controller stopped `input`'s stream (STOP_STREAMING): it stays bound and reserved, and plays nothing until started again (AVB Core §5.4).
+    fn input_stopped(&self, input: In) -> bool {
+        self.endpoints[input.0]
+            .entity
+            .input_binding(input.1)
+            .is_some_and(|binding| binding.flags.contains(AcmpFlags::STREAMING_WAIT))
     }
 
     /// Starts a listener's thread on `stream`, taking frames sent to any
@@ -7064,7 +7273,9 @@ impl Runtime {
         }
         let out = Out(index, change.stream);
         self.endpoints[index].refresh_camera_clusters(change.stream);
-        self.output_mut(out).talker = None;
+        let output = self.output_mut(out);
+        output.talker = None;
+        output.one_frame = false;
         self.withdraw_talker(out);
         self.redeclare_changed(out);
         self.update_capture(out);
@@ -7101,6 +7312,15 @@ impl Runtime {
                 self.update_listener(input);
             }
             EntityEvent::InputUnsettled { index: at } => self.stop_listener(In(index, at)),
+            EntityEvent::InputStreaming {
+                index: at,
+                streaming,
+            } => {
+                let input = In(index, at);
+                let how = if streaming { "started" } else { "stopped" };
+                log(format!("{}: {how} by a controller", self.in_name(input)));
+                self.update_listener(input);
+            }
             EntityEvent::InputUnbound { index: at } => {
                 log(format!("{}: unbound", self.in_name(In(index, at))));
                 self.stop_listener(In(index, at));
@@ -7125,7 +7345,9 @@ impl Runtime {
                 } else {
                     let out = Out(index, at);
                     self.endpoints[index].refresh_camera_clusters(at);
-                    self.output_mut(out).talker = None;
+                    let output = self.output_mut(out);
+                    output.talker = None;
+                    output.one_frame = false;
                     self.withdraw_talker(out);
                     self.redeclare_changed(out);
                 }
@@ -10146,7 +10368,7 @@ mod tests {
         assert!(net_events(&read, &read).is_empty());
     }
 
-    /// An app's video output states the lag its file gives as its pictures' path latency, in place, and its raw video at least the delay avb-media sends it at (BV-41, BV-52).
+    /// An app's video output states the lag its file gives as its pictures' path latency, in place, and before it gives one a picture's time and the coding guess, never 0; its raw video at least the delay avb-media sends it at (BV-41, BV-52).
     #[test]
     fn an_apps_video_output_states_its_lag_in_place() {
         use atdecc::entity::VideoClusterFormat;
@@ -10179,7 +10401,7 @@ mod tests {
         assert_eq!(
             latencies(&device),
             [
-                (VideoClusterFormat::H264, 0),
+                (VideoClusterFormat::H264, 73_333_333),
                 (VideoClusterFormat::RVF, 40_000_000)
             ]
         );
@@ -10206,6 +10428,183 @@ mod tests {
             latencies(&device),
             "as a new start states it"
         );
+        assert!(config.set_video_lag(None));
+        device.set_camera_settings(&config.stream_configs());
+        assert_eq!(
+            latencies(&device)[0],
+            (VideoClusterFormat::H264, 73_333_333),
+            "never 0"
+        );
+    }
+
+    /// A coded video output declared with more than one frame each interval goes on at one once its listener's reservation fails with none receiving it, not while one does (BV-60).
+    #[test]
+    fn a_video_output_falls_back_to_one_frame_when_its_listener_fails() {
+        let at = |frames: u16| {
+            Some(Reservation {
+                max_frame_size: video::OUTPUT_FRAME_SIZE,
+                max_interval_frames: frames,
+                priority: CLASS_B_PRIORITY,
+            })
+        };
+        assert!(falls_back(at(4), Some(ListenerState::AskingFailed)));
+        assert!(!falls_back(at(4), Some(ListenerState::ReadyFailed)));
+        assert!(!falls_back(at(4), Some(ListenerState::Ready)));
+        assert!(!falls_back(at(4), None));
+        assert!(!falls_back(at(1), Some(ListenerState::AskingFailed)));
+        assert!(!falls_back(None, Some(ListenerState::AskingFailed)));
+        // It then reserves one, whatever its file asks.
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(config.set_video_output(Some(&[avb_stream::cvf::h264_format()])));
+        config.streams.last_mut().unwrap().interval_frames = Some(4);
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let mut device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (0, 0));
+        let video = device.out_streams.len() as u16 - 1;
+        assert_eq!(device.video_reservation(video, 1000).1, 4);
+        device.outputs[usize::from(video)].one_frame = true;
+        assert_eq!(
+            device.video_reservation(video, 1000),
+            (video::OUTPUT_FRAME_SIZE, 1)
+        );
+    }
+
+    /// Cameras with other picture sizes or rates make other models, so a controller keeping models by ID reads each one's (AVB Core §5.1).
+    #[test]
+    fn a_cameras_modes_are_part_of_the_model_id() {
+        use atdecc::entity::{VideoCluster, VideoClusterFormat};
+        let identity = crate::model::Identity {
+            vendor_name: "Scramble Tools".into(),
+            model_name: "triib entity".into(),
+            firmware_version: String::new(),
+            logo: None,
+            vendor_logo: None,
+        };
+        let camera = |sizes: Vec<(u16, u16)>, rate: u32| {
+            vec![VideoCluster::new(
+                VideoClusterFormat::MJPEG,
+                sizes,
+                vec![rate],
+                0,
+            )]
+        };
+        let id = |clusters: &[VideoCluster]| model_id(&identity, &[], &[], &[clusters]);
+        let hd = camera(vec![(1280, 720)], 30);
+        assert_eq!(id(&hd), id(&camera(vec![(1280, 720)], 30)));
+        assert_ne!(id(&hd), id(&camera(vec![(1280, 720), (1920, 1080)], 30)));
+        assert_ne!(id(&hd), id(&camera(vec![(1280, 720)], 25)));
+        // What it states as path latency changes as it runs, not the model.
+        let mut later = hd.clone();
+        later[0].path_latency = 50_000_000;
+        assert_eq!(id(&hd), id(&later));
+    }
+
+    /// An entity a controller locks, held back from a change to its streams, still takes the file's mutes for the streams it has at the same places, and no stream takes another's (AVB Core §5.2).
+    #[test]
+    fn a_locked_entity_takes_mutes_only_for_the_streams_it_has() {
+        let mut held = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(held.set_call(Some(("Desktop", "dbus:run.foon"))));
+        let held = held.stream_configs();
+        let call_out = held
+            .iter()
+            .position(|stream| stream.call && stream.direction == Direction::Out)
+            .unwrap();
+        assert!(held[call_out].muted);
+        // The file unmutes the Call output for a call.
+        let mut wanted = held.clone();
+        wanted[call_out].muted = false;
+        assert!(!aligned(&held, &wanted)[call_out].muted);
+        // Another stream comes before it, with the Call output muted again at its new place.
+        let mut moved = held.clone();
+        moved.insert(0, StreamConfig::new(Direction::Out));
+        moved[call_out + 1].muted = true;
+        moved[call_out].muted = false;
+        let taken = aligned(&held, &moved);
+        assert!(taken[call_out].muted, "not another stream's mute");
+        assert_eq!(taken.len(), held.len());
+    }
+
+    /// The names controllers gave it come back from its file as it starts: its group's, a stream's label over the name its audio device keeps, and another descriptor's (AVB Core §5.1).
+    #[test]
+    fn names_controllers_gave_come_back_from_the_file() {
+        use crate::config::DescriptorName;
+        use atdecc::DescriptorType;
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        config.group = Some("Studio".into());
+        config.streams[0].label = Some("Speakers".into());
+        config.names =
+            vec![DescriptorName::new(DescriptorType::CLOCK_DOMAIN, 0, "House clock").unwrap()];
+        let text = toml::to_string(&config).expect("writes");
+        let config: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(config.streams[0].name, "Playback");
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let device = Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (0, 0));
+        let model = device.entity.model();
+        assert_eq!(model.group_name, "Studio");
+        assert_eq!(model.outputs[0].name, "Speakers");
+        assert_eq!(
+            device.entity.descriptor_names().collect::<Vec<_>>(),
+            [(DescriptorType::CLOCK_DOMAIN, 0, "House clock")]
+        );
+        assert_eq!(
+            configured_name(&device.streams, device.out_streams[0]),
+            "Playback"
+        );
+    }
+
+    /// Beside video, the Call and Mic streams share unit 0 with it and every other audio stream sits on AUDIO_UNIT 1; with no video, all audio stays on unit 0 (BV-62).
+    #[test]
+    fn audio_beside_video_takes_the_unit_of_what_it_goes_with() {
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        type Units = Vec<(String, u16)>;
+        let units = |config: &EndpointConfig| -> (Units, Units) {
+            let device = Endpoint::new(
+                config.clone(),
+                0x70,
+                mac,
+                "enp2s0",
+                ClockIdentity(1),
+                (0, 0),
+            );
+            let units = |streams: &[StreamModel]| {
+                streams
+                    .iter()
+                    .map(|stream| (stream.name.clone(), stream.unit))
+                    .collect()
+            };
+            let model = device.entity.model();
+            (units(&model.outputs), units(&model.inputs))
+        };
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        assert!(config.set_call(Some(("Desktop", "dbus:run.foon"))));
+        assert!(config.set_mic_sharing(Some("default")));
+        let all_zero = |streams: &[(String, u16)]| streams.iter().all(|(_, unit)| *unit == 0);
+        let (outputs, inputs) = units(&config);
+        assert!(
+            all_zero(&outputs) && all_zero(&inputs),
+            "{outputs:?} {inputs:?}"
+        );
+        assert!(config.set_video_output(Some(&[avb_stream::cvf::h264_format()])));
+        let (outputs, inputs) = units(&config);
+        let unit_of = |streams: &[(String, u16)], name: &str| {
+            streams
+                .iter()
+                .find(|(named, _)| named == name)
+                .map(|(_, unit)| *unit)
+        };
+        assert_eq!(unit_of(&outputs, "Playback"), Some(1));
+        assert_eq!(unit_of(&inputs, "Listen"), Some(1));
+        assert_eq!(unit_of(&outputs, "Call"), Some(0));
+        assert_eq!(unit_of(&inputs, "Call"), Some(0));
+        assert_eq!(unit_of(&outputs, "Mic"), Some(0));
+        let device = Endpoint::new(
+            config.clone(),
+            0x70,
+            mac,
+            "enp2s0",
+            ClockIdentity(1),
+            (0, 0),
+        );
+        assert_eq!(device.entity.model().audio_units(), 2);
     }
 
     /// The Mic output comes after every other output, so adding it moves none, and takes holds in place, muted while one is held.

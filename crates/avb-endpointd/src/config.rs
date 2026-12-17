@@ -16,6 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use atdecc::EntityId;
+use atdecc::descriptor::DescriptorType;
 use atdecc::stream_format::StreamFormat;
 #[cfg(feature = "daemon")]
 use avb_stream::audio::{Sink, Source};
@@ -282,6 +283,9 @@ pub struct StreamConfig {
     /// Its name, "Out 1", "In 1", "Media Clock Out 1" and on when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// The name a controller gave it, which its descriptor states over `name`; its audio device keeps `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default = "eight")]
     pub channels: u16,
     /// Where its audio comes from or goes: "virtual", its own virtual
@@ -417,6 +421,7 @@ impl StreamConfig {
             camera: false,
             clock_source: false,
             name: String::new(),
+            label: None,
             channels: 8,
             audio: None,
             first_channel: 0,
@@ -509,6 +514,7 @@ impl StreamConfig {
 
     /// Takes the settings a controller gives a stream from `kept`.
     fn keep_controller_settings(&mut self, kept: &StreamConfig) {
+        self.label.clone_from(&kept.label);
         self.format.clone_from(&kept.format);
         match self.direction {
             Direction::Out => self.transit = kept.transit,
@@ -764,6 +770,9 @@ pub struct EndpointConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub name: String,
+    /// The group name a controller gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The app that owns it, as [`Config::app_entity`] made or found it:
     /// kept whatever a controller renames it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -772,6 +781,9 @@ pub struct EndpointConfig {
     /// [`CallConfig`]); a change to it takes effect in place.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<CallConfig>,
+    /// The names controllers gave its other descriptors (see [`DescriptorName`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<DescriptorName>,
     /// Its streams, in order; one output and one input, each with its own
     /// virtual audio device, when there are none.
     #[serde(rename = "stream", skip_serializing_if = "Vec::is_empty")]
@@ -815,9 +827,13 @@ struct EndpointEntry {
     model: Option<String>,
     name: String,
     #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
     app: Option<String>,
     #[serde(default)]
     call: Option<CallConfig>,
+    #[serde(default)]
+    names: Vec<DescriptorName>,
     #[serde(default = "eight")]
     channels: u16,
     #[serde(default)]
@@ -878,11 +894,57 @@ impl From<EndpointEntry> for EndpointConfig {
             is_default: entry.is_default,
             model: entry.model,
             name: entry.name,
+            group: entry.group,
             app: entry.app,
             call: entry.call,
+            names: entry.names,
             streams,
             unknown: entry.unknown,
         }
+    }
+}
+
+/// A name a controller gave one of an entity's descriptors other than the entity and its streams, kept as `names = [{ descriptor = "CLOCK_DOMAIN", index = 0, name = "House clock" }]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptorName {
+    pub descriptor: String,
+    pub index: u16,
+    pub name: String,
+}
+
+/// The descriptors besides the entity and its streams that a controller may name, as `names` writes them.
+const NAMED_DESCRIPTORS: [(&str, DescriptorType); 10] = [
+    ("CONFIGURATION", DescriptorType::CONFIGURATION),
+    ("AUDIO_UNIT", DescriptorType::AUDIO_UNIT),
+    ("VIDEO_UNIT", DescriptorType::VIDEO_UNIT),
+    ("AVB_INTERFACE", DescriptorType::AVB_INTERFACE),
+    ("CLOCK_SOURCE", DescriptorType::CLOCK_SOURCE),
+    ("MEMORY_OBJECT", DescriptorType::MEMORY_OBJECT),
+    ("AUDIO_CLUSTER", DescriptorType::AUDIO_CLUSTER),
+    ("VIDEO_CLUSTER", DescriptorType::VIDEO_CLUSTER),
+    ("CONTROL", DescriptorType::CONTROL),
+    ("CLOCK_DOMAIN", DescriptorType::CLOCK_DOMAIN),
+];
+
+impl DescriptorName {
+    /// The name `name` of descriptor `index` of `descriptor_type`, or none for a type `names` doesn't keep.
+    pub fn new(descriptor_type: DescriptorType, index: u16, name: &str) -> Option<Self> {
+        let (descriptor, _) = NAMED_DESCRIPTORS
+            .iter()
+            .find(|(_, named)| *named == descriptor_type)?;
+        Some(DescriptorName {
+            descriptor: (*descriptor).into(),
+            index,
+            name: name.into(),
+        })
+    }
+
+    /// Its descriptor's type, where `names` knows it.
+    pub fn descriptor_type(&self) -> Option<DescriptorType> {
+        NAMED_DESCRIPTORS
+            .iter()
+            .find(|(descriptor, _)| *descriptor == self.descriptor)
+            .map(|(_, named)| *named)
     }
 }
 
@@ -922,8 +984,10 @@ impl EndpointConfig {
             is_default: false,
             model: None,
             name: name.into(),
+            group: None,
             app: None,
             call: None,
+            names: Vec::new(),
             unknown: Unknown::default(),
             streams: vec![
                 StreamConfig::new(Direction::Out),
@@ -999,8 +1063,10 @@ impl EndpointConfig {
             is_default: true,
             model: Some(DEFAULT_MODEL.into()),
             name: name.into(),
+            group: None,
             app: None,
             call: None,
+            names: Vec::new(),
             unknown: Unknown::default(),
             streams: vec![
                 stream(Direction::Out, "Playback"),

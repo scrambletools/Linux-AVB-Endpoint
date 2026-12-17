@@ -210,13 +210,20 @@ pub fn clusters(formats: &[StreamFormat], input: bool) -> Vec<VideoCluster> {
     clusters
 }
 
-/// Has an output's clusters state `lag`, from a picture's capture to its going to the MAC (BV-41), and an app's raw video at least [`RAW_VIDEO_DELAY_NS`](crate::config::RAW_VIDEO_DELAY_NS) (BV-52).
-pub fn state_lag(clusters: &mut [VideoCluster], lag: Duration) {
+/// Has an app output's clusters state `lag`, from a picture's capture to its going to the MAC, never 0 (BV-41): until the app gives one, coded video's is one picture's time and [`CODING_GUESS`](crate::capture::CODING_GUESS), and raw video's is at least [`RAW_VIDEO_DELAY_NS`](crate::config::RAW_VIDEO_DELAY_NS) (BV-52).
+pub fn state_lag(clusters: &mut [VideoCluster], lag: Option<Duration>) {
+    let lag = lag.filter(|lag| !lag.is_zero());
     for cluster in clusters {
-        let lag = if cluster.format == VideoClusterFormat::RVF {
-            lag.max(Duration::from_nanos(crate::config::RAW_VIDEO_DELAY_NS))
-        } else {
-            lag
+        let lag = match lag {
+            _ if cluster.format == VideoClusterFormat::RVF => lag
+                .unwrap_or_default()
+                .max(Duration::from_nanos(crate::config::RAW_VIDEO_DELAY_NS)),
+            Some(lag) => lag,
+            None => crate::capture::offset(
+                Duration::ZERO,
+                cluster.current_rate,
+                crate::capture::CODING_GUESS,
+            ),
         };
         cluster.path_latency = u32::try_from(lag.as_nanos()).unwrap_or(u32::MAX);
     }

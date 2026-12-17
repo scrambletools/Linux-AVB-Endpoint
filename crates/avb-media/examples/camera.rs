@@ -73,6 +73,7 @@ fn main() {
             formats: vec![format],
             current_format: format,
             channels: 0,
+            unit: 0,
         }],
         inputs: Vec::new(),
         clock_source: 0,
