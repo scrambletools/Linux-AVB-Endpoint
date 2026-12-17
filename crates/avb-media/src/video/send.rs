@@ -36,6 +36,8 @@ const CROSSING: Duration = Duration::from_micros(500);
 /// Pictures waiting to be sent; more than this, and the newest are
 /// dropped until the thread catches up.
 const MOST_WAITING: usize = 4;
+/// Whether H.264 carries RFC 6184's 90 kHz capture time as its `h264_timestamp` (BV-12); off until the released apps time pictures by the AVTP time alone (avb-stream 0.7.1), as older ones take `h264_timestamp` for it.
+const H264_CAPTURE_TIME: bool = false;
 /// The longest the thread waits for a picture or sleeps at once, so that
 /// it sees it should stop.
 const WAIT: Duration = Duration::from_millis(100);
@@ -336,9 +338,12 @@ fn run(
             taken + clock.offset() + i64::try_from(talker.due_after().as_nanos()).unwrap_or(0)
         });
         let timestamp = due.map(|due| due as u32);
-        // RFC 6184's 90 kHz time of its capture (BV-12).
-        let taken = u64::try_from(picture.taken.as_nanos()).unwrap_or(0);
-        let h264_timestamp = (codec == Codec::H264).then(|| cvf::h264_timestamp(taken));
+        let h264_timestamp = if H264_CAPTURE_TIME {
+            let taken = u64::try_from(picture.taken.as_nanos()).unwrap_or(0);
+            (codec == Codec::H264).then(|| cvf::h264_timestamp(taken))
+        } else {
+            timestamp.filter(|_| codec == Codec::H264)
+        };
         let mut sent_all = true;
         for (index, payload) in payloads.iter().enumerate() {
             let marker = index + 1 == payloads.len();

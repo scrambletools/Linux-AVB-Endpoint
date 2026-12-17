@@ -854,8 +854,10 @@ video_lag_ns = 12000000           # pictures due this much later; none when left
   where that's later. A stream allows the most coding time the stream
   before it took, or 40 ms before one has run, and keeps its offset while
   it runs: a change to `video_lag_ns` starts it again. The VIDEO_CLUSTERs
-  state the offset (Basic Video BV-15, BV-40, BV-41). H.264 carries each
-  picture's capture time as its 90 kHz `h264_timestamp` (BV-12).
+  state the offset (Basic Video BV-15, BV-40, BV-41). H.264 carries no
+  `h264_timestamp` yet: apps built on avb-stream before 0.7.1 take it for
+  the presentation time, so the 90 kHz capture time (BV-12) waits until
+  the released apps read the AVTP time alone.
 - **What doesn't fit:** a picture that needs more frames than the
   reservation carries in a picture's time, or whose last frame would go
   after its offset, is left out whole and counted. After one, H.264 waits

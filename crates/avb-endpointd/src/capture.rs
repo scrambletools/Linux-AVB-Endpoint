@@ -30,6 +30,8 @@ const MJPEG_SIZES: [(u32, u32); 2] = [MJPEG_SIZE, (1920, 1080)];
 const H264_SIZES: [(u32, u32); 2] = [(1920, 1080), (1280, 720)];
 /// The most pictures a second sent.
 const MOST_RATE: u32 = 30;
+/// Whether H.264 carries RFC 6184's 90 kHz capture time as its `h264_timestamp` (BV-12); off until the released apps time pictures by the AVTP time alone (avb-stream 0.7.1), as older ones take `h264_timestamp` for it.
+const H264_CAPTURE_TIME: bool = false;
 /// A mode slower than this is used only where no other makes the format.
 const SLOW: u32 = 25;
 /// One class B interval, in which the reservation carries `interval_frames` frames.
@@ -972,7 +974,8 @@ fn send(
             continue;
         }
         keyless = false;
-        let h264_timestamp = (picture.codec == Codec::H264).then_some(picture.h264_timestamp);
+        let h264_timestamp =
+            (H264_CAPTURE_TIME && picture.codec == Codec::H264).then_some(picture.h264_timestamp);
         for (at, payload) in picture.payloads.iter().enumerate() {
             cvf::build(
                 &mut avtpdu,
