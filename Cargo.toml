@@ -27,13 +27,3 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-
-# atdecc 0.6.0, the AVB Core entity model, is on scrambletools/avb main
-# but not yet on crates.io: until it is released, the avb crates come
-# from that commit, all four, so there is one of each. The release takes
-# this out.
-[patch.crates-io]
-atdecc = { git = "https://github.com/scrambletools/avb", rev = "cedf7c3f7e02a7371e3dac81948165e3ec511ef4" }
-avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "cedf7c3f7e02a7371e3dac81948165e3ec511ef4" }
-avb-net = { git = "https://github.com/scrambletools/avb", rev = "cedf7c3f7e02a7371e3dac81948165e3ec511ef4" }
-avb-stream = { git = "https://github.com/scrambletools/avb", rev = "cedf7c3f7e02a7371e3dac81948165e3ec511ef4" }
