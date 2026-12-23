@@ -4,6 +4,76 @@ Each avb-endpointd release's changes, newest first. Each section is also
 its GitHub release's notes. Releases before 0.4.1 are on the
 [releases page](https://github.com/scrambletools/Linux-AVB-Endpoint/releases).
 
+## [0.8.0] (2026-12-22)
+
+Entities now keep to AVB Core's entity model and Basic Video's unit
+layout, and a call app can offer call preview. The release takes
+atdecc 0.6.0 and avb-stream 0.8.0, whose types are in avb-endpointd's
+and avb-pipewire's APIs, so both crates take a minor version.
+
+### AVDECC
+
+- Each controller has its own sequence of unsolicited notifications.
+  A registered controller that sends nothing for 30 s is asked whether
+  it is there, twice, and dropped if it doesn't answer.
+- The entity answers GET_CONFIGURATION, SET_CONFIGURATION,
+  START_STREAMING, STOP_STREAMING and GET_DYNAMIC_INFO, which used to
+  get NOT_IMPLEMENTED. A controller can stop and start a bound input.
+- Every descriptor with a name takes GET_NAME and SET_NAME. Names a
+  controller sets come back after a restart: a stream's `label`, the
+  entity's `group` and other descriptors' `names`, all kept in the
+  file.
+- While a controller holds an entity's lock, edits to the file for that
+  entity wait until it lets go.
+- Controllers are told only of real changes, of locking and unlocking,
+  of AS path changes, and of what changed when the daemon rebuilds an
+  entity.
+- Stream inputs state a buffer length of 2.126 ms where they stated 0,
+  and the entity states class A or class B support from its streams'
+  formats, where it always stated class A.
+- With video on, Playback and Listen move to AUDIO_UNIT 1, and the Call
+  and Mic streams stay on AUDIO_UNIT 0 beside VIDEO_UNIT 0 (BV-62).
+- The model ID counts a camera's picture sizes and rates, and the model
+  revision is 9, so controllers that keep models by ID read them again.
+
+### Video
+
+- MJPEG and H.264 outputs state a path latency of 73.3 ms until their
+  app states a lag, where they stated 0 (BV-41). avb-media's own video
+  output on a Mac does the same.
+- A coded video output declared at more than one frame per interval
+  falls back to one when its only listener's reservation fails, until
+  its format or picture size changes (BV-60).
+
+### Calls
+
+- `previews = true` in an entity's `call` sets the PREVIEW flag in its
+  Probe answers. Only an app that supports call preview writes it, and
+  no released app does.
+- A ring's flags reach the app as the platform data `avb-ring-flags`, a
+  byte, beside the `avb-call` parameter, which is unchanged. Apps that
+  don't know the key pass over it.
+
+### Crates
+
+- avb-endpointd: `StreamConfig::label`, `EndpointConfig::group`,
+  `EndpointConfig::names` with `DescriptorName`, and
+  `CallConfig::previews`. Code that builds these structs field by field
+  needs the new fields.
+- avb-media: `CallOffer::Offer` takes `previews`, `Ringing` carries the
+  ring's flags, and `Extension::previews` lets a Mac's entity state
+  PREVIEW.
+- avb-media: the Mac's entity reports its reservations and its Call
+  streams' counters, and its model goes to revision 8.
+- avb-pipewire 0.6.0, on avb-stream 0.8.0.
+
+### Dependencies
+
+- atdecc 0.6.0 and avb-stream 0.8.0 from crates.io, for the AVDECC
+  changes and call preview above.
+
+**Full changelog**: https://github.com/scrambletools/Linux-AVB-Endpoint/compare/avb-endpointd-v0.7.4...avb-endpointd-v0.8.0
+
 ## [0.7.4] (2026-12-17)
 
 0.7.3 put each H.264 picture's 90 kHz capture time in `h264_timestamp`.
