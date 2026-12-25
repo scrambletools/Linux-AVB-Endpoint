@@ -151,6 +151,7 @@ impl TimeSync {
             monotonic: i64::try_from(monotonic.as_nanos()).ok()?,
             gptp: i64::try_from(gptp).ok()?,
             rate,
+            grandmaster: self.grandmaster().unwrap_or(0),
         })
     }
 

@@ -372,6 +372,7 @@ pub(crate) fn output_counters(stats: &TalkerStats) -> [u32; 32] {
     let mut counters = [0; 32];
     counters[0] = 1; // stream_start
     counters[3] = stats.media_resets as u32;
+    counters[4] = stats.timestamps_uncertain as u32;
     counters[5] = stats.frames_sent as u32;
     counters[7] = stats.frames_sent as u32;
     counters
@@ -384,6 +385,7 @@ pub(crate) fn input_counters(stats: &ListenerStats) -> [u32; 32] {
     counters[1] = stats.media_unlocked as u32;
     counters[2] = stats.interrupted as u32;
     counters[3] = stats.sequence_mismatches as u32;
+    counters[5] = stats.timestamps_uncertain as u32;
     counters[6] = stats.frames_received as u32;
     counters[8] = stats.unsupported_formats as u32;
     counters[9] = stats.late as u32;

@@ -22,6 +22,7 @@ use avb_net::stream::FrameSender;
 use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
 use avb_stream::rvf::{self, Packer, RawFormat};
+use avb_stream::uncertain;
 
 /// AVTP's ethertype, and the VLAN tag's.
 const ETHERTYPE_AVTP: u16 = 0x22f0;
@@ -357,6 +358,7 @@ fn run(
                 payload,
             };
             cvf::build(&mut packing.avtpdu, &pdu);
+            uncertain::mark(&mut packing.avtpdu, clock.uncertain());
             ethernet(&mut packing.frame, &talker, &packing.avtpdu);
             if !wait_until(packing.next, stop) {
                 return;
@@ -422,6 +424,7 @@ fn send_raw(
             return;
         }
         ethernet(frame, talker, avtpdu);
+        uncertain::mark(&mut frame[ETHERNET_LEN..], clock.uncertain());
         last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
         if !wait_until(last, stop) {
             stopped = true;
@@ -563,6 +566,9 @@ fn huffman_tables(jpeg: &[u8]) -> Option<std::collections::HashMap<u8, Vec<u8>>>
         at += 2 + length;
     }
 }
+
+/// The octets [`ethernet`] writes before the AVTP data unit.
+const ETHERNET_LEN: usize = 18;
 
 /// Writes the Ethernet frame that carries `avtpdu` on `talker`'s stream:
 /// its addresses, and its VLAN tag with the stream's priority.

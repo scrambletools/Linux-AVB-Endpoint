@@ -7635,6 +7635,7 @@ impl Runtime {
                 let mut counters = [0; 32];
                 counters[0] = 1; // stream_start
                 counters[3] = low(stats.media_resets);
+                counters[4] = low(stats.timestamps_uncertain);
                 counters[5] = low(stats.frames_sent);
                 counters[7] = low(stats.frames_sent);
                 endpoint.entity.set_counters(
@@ -7653,6 +7654,7 @@ impl Runtime {
                         counters[1] = low(stats.media_unlocked);
                         counters[2] = low(stats.interrupted);
                         counters[3] = low(stats.sequence_mismatches);
+                        counters[5] = low(stats.timestamps_uncertain);
                         counters[6] = low(stats.frames_received);
                         counters[8] = low(stats.unsupported_formats);
                         counters[9] = low(stats.late);

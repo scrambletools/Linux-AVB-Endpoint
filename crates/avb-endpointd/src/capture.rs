@@ -16,6 +16,7 @@ use avb_pipewire::VirtualCamera;
 use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
 use avb_stream::rvf::{self, Packer};
+use avb_stream::uncertain;
 use serde::{Deserialize, Serialize};
 
 use crate::mjpeg::{self, Encoder, Planes};
@@ -997,6 +998,7 @@ fn send(
             frame.extend_from_slice(&tag.to_be_bytes());
             frame.extend_from_slice(&0x22f0u16.to_be_bytes());
             frame.extend_from_slice(&avtpdu);
+            uncertain::mark(&mut frame[18..], clock.uncertain());
             std::thread::sleep(next.saturating_sub(avb_net::clock::monotonic_now()));
             next += spacing;
             if sender.send(&frame).is_err() {
@@ -1045,6 +1047,7 @@ impl RawSending<'_> {
             frame.extend_from_slice(&self.tag.to_be_bytes());
             frame.extend_from_slice(&0x22f0u16.to_be_bytes());
             frame.extend_from_slice(avtpdu);
+            uncertain::mark(&mut frame[18..], clock.uncertain());
             last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
             std::thread::sleep(last.saturating_sub(avb_net::clock::monotonic_now()));
             let _ = self.sender.send(&frame);
