@@ -40,7 +40,7 @@ use avb_pipewire::{CameraSpec, DeviceSpec, VirtualAudio, VirtualDevice};
 
 use crate::config::{
     Config, Direction, EndpointConfig, LiteChoice, MOST_STREAMS, SrClass, StreamConfig,
-    binding_text,
+    binding_text, bound_stream_text,
 };
 use crate::connections::{Action, Connections, RELEASE, Seen};
 use crate::devices::{self, FoundStream, RemoteStream, Way};
@@ -154,10 +154,6 @@ const GROWN_LEAVE_ALLS: u32 = 2;
 const GENERATIONS: u8 = 4;
 const GROWN_AFTER: Duration = Duration::from_secs(1);
 const GROWN_MOST: Duration = Duration::from_secs(32);
-/// The octets each frame takes on the wire beyond its AVTPDU, as MSRP
-/// counts a stream's bandwidth: preamble, MAC header, VLAN tag, frame
-/// check and the gap after.
-const FRAME_OVERHEAD: u64 = 42;
 
 /// The fewest stream addresses MAAP claims, so talkers added while the
 /// daemon runs take theirs from the same block.
@@ -325,6 +321,36 @@ fn stream_generation(stream: StreamId, generation: u8) -> StreamId {
     StreamId((stream.0 & !0xc0) | (u64::from(generation % GENERATIONS) << 6))
 }
 
+/// An output's place among its entity's stream IDs, whatever its generation.
+fn stream_place(stream: StreamId) -> u8 {
+    stream.0 as u8 & !0xc0
+}
+
+/// The last octet of each output's stream ID, from the ones kept: an output without one, or with another's, takes its index or the first place free.
+fn stream_numbers(kept: &[Option<u8>]) -> Vec<u8> {
+    let mut taken = [false; MOST_STREAMS];
+    let mut numbers: Vec<Option<u8>> = kept
+        .iter()
+        .map(|kept| {
+            kept.filter(|number| !std::mem::replace(&mut taken[usize::from(number & !0xc0)], true))
+        })
+        .collect();
+    for (index, number) in numbers.iter_mut().enumerate() {
+        if number.is_some() {
+            continue;
+        }
+        let place = Some(index)
+            .filter(|&index| taken.get(index) == Some(&false))
+            .or_else(|| taken.iter().position(|taken| !taken))
+            .unwrap_or(index);
+        if let Some(taken) = taken.get_mut(place) {
+            *taken = true;
+        }
+        *number = Some(place as u8);
+    }
+    numbers.into_iter().flatten().collect()
+}
+
 /// What a bridge reserves for a stream from its Talker Advertise: its
 /// frame size, its frames each interval and its class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,9 +377,7 @@ impl Reservation {
         } else {
             8000
         };
-        (u64::from(self.max_frame_size) + FRAME_OVERHEAD)
-            * u64::from(self.max_interval_frames)
-            * intervals
+        msrp::wire_octets(self.max_frame_size) * u64::from(self.max_interval_frames) * intervals
     }
 
     /// Whether a talker that declared this and now declares `declaration`
@@ -1023,6 +1047,9 @@ impl Endpoint {
                         flags: AcmpFlags::empty(),
                     },
                 );
+                if let Some(stream) = self.in_config(input).bound_stream_id() {
+                    self.entity.restore_bound_stream(input, stream);
+                }
             }
         }
         log(format!(
@@ -1363,8 +1390,17 @@ impl Endpoint {
         };
         // A talker's streams have no destination until MAAP gives them
         // one.
-        let addressed: Vec<(StreamId, MacAddress)> = (0..out_streams.len() as u16)
-            .map(|index| (output_stream(mac, instance, index), UNADDRESSED))
+        let kept: Vec<Option<u8>> = out_streams
+            .iter()
+            .map(|&place| streams[place].stream_number)
+            .collect();
+        let numbers = stream_numbers(&kept);
+        let addressed: Vec<(StreamId, MacAddress)> = numbers
+            .iter()
+            .map(|&number| {
+                let stream = output_stream(mac, instance, u16::from(number));
+                (stream, UNADDRESSED)
+            })
             .collect();
         let mut entity = Entity::new(model, &addressed);
         for kept in &config.names {
@@ -1384,7 +1420,13 @@ impl Endpoint {
             config,
             entity,
             generic_model,
-            outputs: out_streams.iter().map(|_| OutputState::default()).collect(),
+            outputs: numbers
+                .iter()
+                .map(|number| OutputState {
+                    generation: number >> 6,
+                    ..OutputState::default()
+                })
+                .collect(),
             inputs: in_streams.iter().map(|_| InputState::default()).collect(),
             streams,
             configured,
@@ -1400,6 +1442,24 @@ impl Endpoint {
             call_checked: None,
             call_gone: CallAppGone::default(),
         }
+    }
+
+    /// Each output's place among the entity's stream IDs.
+    fn stream_places(&self) -> Vec<u8> {
+        (0..self.outputs.len() as u16)
+            .filter_map(|at| self.entity.output_stream(at))
+            .map(|(stream, _)| stream_place(stream))
+            .collect()
+    }
+
+    /// Its streams, each output with the last octet of its stream ID.
+    fn numbered_streams(&self) -> Vec<StreamConfig> {
+        let mut streams = self.streams.clone();
+        for (at, place) in self.out_streams.iter().enumerate() {
+            let stream = self.entity.output_stream(at as u16);
+            streams[*place].stream_number = stream.map(|(stream, _)| stream.0 as u8);
+        }
+        streams
     }
 
     /// The bus name of the app taking its calls, where calls wake it by
@@ -1986,7 +2046,12 @@ impl Endpoint {
                 )
             })
         };
+        let place = |endpoint: &Endpoint| {
+            let stream = endpoint.entity.output_stream(index).filter(|_| !input);
+            stream.map(|(stream, _)| stream_place(stream))
+        };
         model(self) == model(earlier)
+            && place(self) == place(earlier)
             && (
                 this.clock,
                 this.video,
@@ -2091,8 +2156,8 @@ pub struct Runtime {
     /// declared at the latest.
     shared_bandwidth: HashMap<u64, u64>,
     shared_held: HashMap<u64, (u32, Duration)>,
-    /// Outputs that went away, by entity and index, while a bridge may still hold their streams.
-    retired: HashMap<(EntityId, u16), Retired>,
+    /// Outputs that went away, by entity and place among its stream IDs, while a bridge may still hold their streams.
+    retired: HashMap<(EntityId, u8), Retired>,
     /// The interface's counters, as every endpoint on it reports them for
     /// its AVB_INTERFACE: how often the link came up and went down, and
     /// the grandmaster changed; and the grandmaster gptpd last named.
@@ -2741,6 +2806,8 @@ impl Runtime {
                     unmuted_by: Vec::new(),
                     held_off_by: Vec::new(),
                     video_lag_ns: None,
+                    bound_stream: None,
+                    stream_number: None,
                     unknown: crate::config::Unknown::default(),
                     ..stream.clone()
                 })
@@ -2793,8 +2860,17 @@ impl Runtime {
             .filter(|(place, _)| !goes_on.contains(&Some(*place)))
             .filter(|(place, _)| !held.contains_key(&entity_id(mac, instances[*place])))
             .map(|(place, entry)| {
+                let mut entry = entry.clone();
+                let id = entity_id(mac, instances[place]);
+                let before = self
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.entity.entity_id() == id);
+                if let Some(before) = before {
+                    entry.fill_stream_numbers(&before.numbered_streams());
+                }
                 let mut made = Endpoint::new(
-                    entry.clone(),
+                    entry,
                     instances[place],
                     mac,
                     &self.interface,
@@ -2807,9 +2883,9 @@ impl Runtime {
             .collect();
         // A device whose entry changed, as when a stream was added, takes
         // over from itself rather than leaving: its outputs keep their
-        // places in the MAAP block, in order, so their streams' addresses
-        // stay where listeners take them.
-        let kept: HashMap<EntityId, Vec<u16>> = self
+        // places in the MAAP block, by their stream IDs, so their streams'
+        // addresses stay where listeners take them.
+        let kept: HashMap<EntityId, Vec<(u8, u16)>> = self
             .endpoints
             .iter()
             .zip(&goes_on)
@@ -2819,6 +2895,7 @@ impl Runtime {
             })
             .map(|(endpoint, _)| {
                 let slots = endpoint.outputs.iter().map(|output| output.slot);
+                let slots = endpoint.stream_places().into_iter().zip(slots);
                 (endpoint.entity.entity_id(), slots.collect())
             })
             .collect();
@@ -2829,7 +2906,7 @@ impl Runtime {
             .zip(&goes_on)
             .filter(|(_, place)| place.is_some())
             .flat_map(|(endpoint, _)| endpoint.outputs.iter().map(|output| output.slot))
-            .chain(kept.values().flatten().copied())
+            .chain(kept.values().flatten().map(|(_, slot)| *slot))
             .collect();
         let reused = |endpoint: &Endpoint| {
             kept.get(&endpoint.entity.entity_id())
@@ -2918,9 +2995,22 @@ impl Runtime {
             endpoint.entity.set_gptp(now, gptp.clone());
             endpoint.make_missing_devices(self.audio.as_ref());
             endpoint.make_missing_rings();
-            let mut slots = kept.get(&id).cloned().unwrap_or_default().into_iter();
+            let places = endpoint.stream_places();
+            let (own, left): (Vec<_>, Vec<_>) = kept
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|(place, _)| places.contains(place));
+            let mut left = left.into_iter().map(|(_, slot)| slot);
             for (index, output) in endpoint.outputs.iter_mut().enumerate() {
-                output.slot = slots.next().or_else(|| free.next()).unwrap_or_default();
+                output.slot = own
+                    .iter()
+                    .find(|(place, _)| *place == places[index])
+                    .map(|(_, slot)| *slot)
+                    .or_else(|| left.next())
+                    .or_else(|| free.next())
+                    .unwrap_or_default();
                 if let Some(address) = self
                     .maap
                     .as_ref()
@@ -2943,6 +3033,7 @@ impl Runtime {
             self.maap = Some(maap);
         }
         self.config = config.clone();
+        self.keep_stream_numbers();
         self.locked_config = None;
         if !held_back.is_empty() {
             let mut ids = Vec::new();
@@ -4157,6 +4248,7 @@ impl Runtime {
         for endpoint in &mut self.endpoints {
             endpoint.begin(now);
         }
+        self.keep_stream_numbers();
     }
 
     /// Takes one endpoint off the network while another program advertises
@@ -4272,14 +4364,10 @@ impl Runtime {
         made.entity.take_over(now, &earlier.entity);
         made.entity
             .carry_streams(&earlier.entity, &outputs, &inputs);
-        // Carried talkers keep their generation's stream ID in the made entity.
+        // Carried talkers keep their stream IDs in the made entity.
         for &at in &outputs {
-            let generation = made.outputs[usize::from(at)].generation;
-            if let Some((stream_id, _)) = made.entity.output_stream(at)
-                && generation != 0
-            {
-                made.entity
-                    .set_output_stream_id(at, stream_generation(stream_id, generation));
+            if let Some((stream_id, _)) = earlier.entity.output_stream(at) {
+                made.entity.set_output_stream_id(at, stream_id);
             }
         }
         made.entity.notify_changes(&earlier.entity);
@@ -4351,7 +4439,7 @@ impl Runtime {
             .collect();
         // Each stream's name, format and binding, in the configured
         // streams' order: a name controllers gave it as its label.
-        let mut streams = endpoint.streams.clone();
+        let mut streams = endpoint.numbered_streams();
         let label = |place: usize, given: Option<&StreamModel>| {
             given
                 .map(|stream| stream.name.clone())
@@ -4391,6 +4479,13 @@ impl Runtime {
                 .entity
                 .input_binding(at as u16)
                 .map(|binding| binding_text(binding.talker, binding.talker_unique_id));
+            streams[*place].bound_stream = endpoint
+                .entity
+                .input_binding(at as u16)
+                .zip(endpoint.entity.bound_stream(at as u16))
+                .map(|(binding, stream)| {
+                    bound_stream_text(binding.talker, binding.talker_unique_id, stream)
+                });
         }
         // The pool's streams are the daemon's, not the file's.
         streams.truncate(endpoint.configured);
@@ -4423,6 +4518,28 @@ impl Runtime {
                 keep(entry);
             }
         });
+    }
+
+    /// Keeps the stream IDs of every entity's outputs in the configuration, for the next start.
+    fn keep_stream_numbers(&mut self) {
+        for index in 0..self.endpoints.len() {
+            let endpoint = &self.endpoints[index];
+            let mut streams = endpoint.numbered_streams();
+            streams.truncate(endpoint.configured);
+            let instance = endpoint.config.instance_at(endpoint.place);
+            let Some(entry) = self.config.endpoints.get_mut(endpoint.place) else {
+                continue;
+            };
+            let before = entry.clone();
+            entry.keep_stream_numbers(&streams);
+            if *entry != before {
+                self.write_back(|now| {
+                    if let Some(entry) = now.entity_mut(instance) {
+                        entry.keep_stream_numbers(&streams);
+                    }
+                });
+            }
+        }
     }
 
     /// Mutes an entity's call output, in place and in the file, once the
@@ -5518,7 +5635,8 @@ impl Runtime {
                 self.registration(registration);
             }
             while self.port.mvrp.poll_event().is_some() {}
-            if !self.flush() {
+            let settled = self.settle_awaited();
+            if !self.flush() && !settled {
                 break;
             }
         }
@@ -5839,7 +5957,7 @@ impl Runtime {
             let mut given_up = output.given_up;
             given_up[usize::from(output.generation)] = Some(since);
             self.retired.insert(
-                (entity, out.1),
+                (entity, self.place_of(out)),
                 Retired {
                     generation: output.generation,
                     given_up,
@@ -5863,7 +5981,7 @@ impl Runtime {
             if output.declared.is_some() || output.given_up.iter().any(Option::is_some) {
                 continue;
             }
-            let key = (self.entity_of(out.0), out.1);
+            let key = (self.entity_of(out.0), self.place_of(out));
             let Some(retired) = self.retired.remove(&key) else {
                 continue;
             };
@@ -5906,11 +6024,18 @@ impl Runtime {
             }
         }
         if moved {
+            self.keep_stream_numbers();
             let now = self.now();
             for input in self.ins() {
                 self.endpoints[input.0].entity.probe_again(now, input.1);
             }
         }
+    }
+
+    /// An output's place among its entity's stream IDs.
+    fn place_of(&self, out: Out) -> u8 {
+        let stream = self.endpoints[out.0].entity.output_stream(out.1);
+        stream.map_or(out.1 as u8, |(stream, _)| stream_place(stream))
     }
 
     /// When a talker whose format changed declares again: soon, unless its
@@ -5972,6 +6097,7 @@ impl Runtime {
             self.out_name(out),
             Reservation::why(self.config.new_stream_id_on_change)
         ));
+        self.keep_stream_numbers();
         let now = self.now();
         for input in self.ins() {
             self.endpoints[input.0].entity.probe_again(now, input.1);
@@ -6627,6 +6753,39 @@ impl Runtime {
         }
         self.sharers.tell_talker(stream_id, declaration);
         self.update_own_talkers();
+    }
+
+    /// Settles each bound input whose talker answers no probe on its stream as the talker declares it (AVB Core 4.3); whether any did.
+    fn settle_awaited(&mut self) -> bool {
+        let mut settled = false;
+        for input in self.ins() {
+            let Some(stream_id) = self.endpoints[input.0].entity.awaited_stream(input.1) else {
+                continue;
+            };
+            let declaration = match &self.lite {
+                Some(lite) => lite.talkers.get(&stream_id.0).map(|heard| heard.0),
+                None => self
+                    .sharers
+                    .declaration(stream_id.0)
+                    .or_else(|| self.talkers.get(&stream_id.0).copied()),
+            };
+            let Some(declaration) = declaration else {
+                continue;
+            };
+            // AVB Lite's unicast declares no address: its copies come here.
+            let destination = if declaration.destination.0 == [0; 6] {
+                self.mac
+            } else {
+                declaration.destination
+            };
+            let stream = atdecc::entity::ProbedStream {
+                stream_id,
+                destination,
+                vlan_id: declaration.vlan_id,
+            };
+            settled |= self.endpoints[input.0].entity.settle_input(input.1, stream);
+        }
+        settled
     }
 
     /// An input settled on a stream, moved to another, or stopped: the
@@ -7307,7 +7466,7 @@ impl Runtime {
             EntityEvent::InputSettled { index: at, stream } => {
                 let input = In(index, at);
                 log(format!(
-                    "{}: probed stream {} to {}",
+                    "{}: found stream {} to {}",
                     self.in_name(input),
                     stream.stream_id,
                     stream.destination
@@ -7318,6 +7477,7 @@ impl Runtime {
                     state.listener = None;
                 }
                 self.update_listener(input);
+                self.keep_settings(index);
             }
             EntityEvent::InputUnsettled { index: at } => self.stop_listener(In(index, at)),
             EntityEvent::InputStreaming {
@@ -9341,8 +9501,8 @@ mod tests {
         };
         let cell_6 = declared(StreamFormat(0x0205_0220_0080_c000), CLASS_B_PRIORITY);
         let cell_7 = declared(StreamFormat(0x0207_0220_0081_8000), CLASS_B_PRIORITY);
-        assert_eq!(cell_6, (120 + 42) * 4000);
-        assert_eq!(cell_7, (216 + 42) * 4000);
+        assert_eq!(cell_6, (120 + 43) * 4000);
+        assert_eq!(cell_7, (216 + 43) * 4000);
         assert!(cell_7 > cell_6);
         let class_a = declared(StreamFormat(0x0205_0220_0200_6000), PRIORITY);
         let as_class_b = declared(StreamFormat(0x0205_0220_0200_6000), CLASS_B_PRIORITY);
@@ -9770,6 +9930,47 @@ mod tests {
         assert_eq!(stream_generation(stream_generation(last, 3), 0), last);
         // Four generations, round again.
         assert_eq!(stream_generation(first, 4), first);
+    }
+
+    #[test]
+    fn stream_numbers_stay_with_their_outputs() {
+        assert_eq!(stream_numbers(&[None, None, None]), [0, 1, 2]);
+        // The first output is gone, and one was added: the others stay.
+        assert_eq!(stream_numbers(&[Some(1), Some(0x42), None]), [1, 0x42, 0]);
+        // Two of one place, whatever their generations: the second takes another.
+        assert_eq!(stream_numbers(&[Some(0), Some(0x40)]), [0, 1]);
+        assert_eq!(stream_numbers(&[None, Some(0)]), [1, 0]);
+        let all = stream_numbers(&[None; MOST_STREAMS]);
+        assert!(all.iter().copied().eq(0..MOST_STREAMS as u8));
+    }
+
+    /// An output keeps its stream ID over a restart, moved to another generation or with an earlier output gone, and none takes on another's.
+    #[test]
+    fn an_output_keeps_its_stream_id_over_a_restart() {
+        let named = |name: &str| StreamConfig {
+            name: name.into(),
+            ..stream(Direction::Out, 2)
+        };
+        let ids = |endpoint: &Endpoint| -> Vec<u64> {
+            (0..endpoint.outputs.len() as u16)
+                .filter_map(|at| endpoint.entity.output_stream(at))
+                .map(|(stream, _)| stream.0)
+                .collect()
+        };
+        let mut before = endpoint(vec![named("A"), named("B")]);
+        let (moved, _) = before.entity.output_stream(1).expect("an output");
+        before
+            .entity
+            .set_output_stream_id(1, stream_generation(moved, 2));
+        let kept = before.numbered_streams();
+        let again = endpoint(kept.clone());
+        assert_eq!(ids(&again), ids(&before));
+        assert_eq!(again.outputs[1].generation, 2);
+        // Without A, B is first and still itself, so A's talker isn't carried on as B's.
+        let alone = endpoint(vec![kept[1].clone()]);
+        assert_eq!(ids(&alone), ids(&before)[1..]);
+        assert!(!alone.runs_as(&before, false, 0));
+        assert!(again.runs_as(&before, false, 0) && again.runs_as(&before, false, 1));
     }
 
     fn endpoint(streams: Vec<StreamConfig>) -> Endpoint {
@@ -10351,7 +10552,7 @@ mod tests {
             max_interval_frames: 1,
             priority: CLASS_B_PRIORITY,
         };
-        assert_eq!(reservation.bandwidth() * 8, 49_344_000);
+        assert_eq!(reservation.bandwidth() * 8, 49_376_000);
 
         // Other formats: the one chosen goes where it isn't offered.
         config.streams.last_mut().unwrap().format = Some(format!("{:#018x}", mjpeg.0));

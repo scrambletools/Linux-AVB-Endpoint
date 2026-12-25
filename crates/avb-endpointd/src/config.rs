@@ -15,9 +15,9 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use atdecc::EntityId;
 use atdecc::descriptor::DescriptorType;
 use atdecc::stream_format::StreamFormat;
+use atdecc::{EntityId, StreamId};
 #[cfg(feature = "daemon")]
 use avb_stream::audio::{Sink, Source};
 use serde::{Deserialize, Serialize};
@@ -310,6 +310,12 @@ pub struct StreamConfig {
     /// `bound` keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
+    /// For an input, `bound` again and the ID its stream had, as `"0x...:0 0x..."`; it counts only while it names what `bound` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_stream: Option<String>,
+    /// For an output, the last octet of its stream ID, which the daemon keeps as streams come and go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_number: Option<u8>,
     /// For an input, the stream channel each of its audio's channels
     /// plays, as controllers mapped them: a number from 1 for each audio
     /// channel in turn, or - for silence, such as "1 2 2 -"; one to one
@@ -428,6 +434,8 @@ impl StreamConfig {
             format: None,
             transit: None,
             bound: None,
+            bound_stream: None,
+            stream_number: None,
             mappings: None,
             class: SrClass::A,
             ring_frames: None,
@@ -517,11 +525,15 @@ impl StreamConfig {
         self.label.clone_from(&kept.label);
         self.format.clone_from(&kept.format);
         match self.direction {
-            Direction::Out => self.transit = kept.transit,
+            Direction::Out => {
+                self.transit = kept.transit;
+                self.stream_number = kept.stream_number;
+            }
             Direction::In => {
                 self.clock_source = kept.clock_source;
                 self.mappings.clone_from(&kept.mappings);
                 self.bound.clone_from(&kept.bound);
+                self.bound_stream.clone_from(&kept.bound_stream);
             }
         }
     }
@@ -619,6 +631,14 @@ impl StreamConfig {
     /// The talker and stream output it is bound to.
     pub fn bound_to(&self) -> Option<(EntityId, u16)> {
         parse_binding(self.bound.as_deref()?)
+    }
+
+    /// The ID of the stream it is bound to, as last found.
+    pub fn bound_stream_id(&self) -> Option<StreamId> {
+        let (binding, stream) = self.bound_stream.as_deref()?.split_once(' ')?;
+        (Some(binding) == self.bound.as_deref())
+            .then(|| stream.parse().ok())
+            .flatten()
     }
 
     /// An input's mappings, as `(stream channel, audio channel)` from 0.
@@ -957,6 +977,11 @@ pub fn binding_text(talker: EntityId, output: u16) -> String {
     format!("{talker}:{output}")
 }
 
+/// A bound stream's ID as `bound_stream` keeps it.
+pub fn bound_stream_text(talker: EntityId, output: u16, stream: StreamId) -> String {
+    format!("{} {stream}", binding_text(talker, output))
+}
+
 fn eight() -> u16 {
     8
 }
@@ -1008,6 +1033,15 @@ impl EndpointConfig {
             }
             return;
         }
+        self.for_each_alike(kept, StreamConfig::keep_controller_settings);
+    }
+
+    /// Calls `each` with every one of its streams that `kept` has too, of the same direction and name.
+    fn for_each_alike(
+        &mut self,
+        kept: &[StreamConfig],
+        each: impl Fn(&mut StreamConfig, &StreamConfig),
+    ) {
         for (at, stream) in kept.iter().enumerate() {
             let alike = |other: &StreamConfig| {
                 other.direction == stream.direction && other.name == stream.name
@@ -1019,9 +1053,36 @@ impl EndpointConfig {
                 .filter(|own| alike(own))
                 .nth(earlier)
             {
-                own.keep_controller_settings(stream);
+                each(own, stream);
             }
         }
+    }
+
+    /// Takes the stream numbers its outputs have in `kept`; an entity that lists no streams stays so while each has its place's own.
+    pub fn keep_stream_numbers(&mut self, kept: &[StreamConfig]) {
+        if self.streams.is_empty() {
+            let moved = kept
+                .iter()
+                .filter(|stream| stream.direction == Direction::Out)
+                .enumerate()
+                .any(|(at, stream)| {
+                    stream
+                        .stream_number
+                        .is_some_and(|number| usize::from(number) != at)
+                });
+            if moved {
+                self.streams = kept.to_vec();
+            }
+            return;
+        }
+        self.for_each_alike(kept, |own, stream| own.stream_number = stream.stream_number);
+    }
+
+    /// Gives its outputs without a stream number the one they have in `held`, as where an app wrote the file from an older copy.
+    pub fn fill_stream_numbers(&mut self, held: &[StreamConfig]) {
+        self.for_each_alike(held, |own, stream| {
+            own.stream_number = own.stream_number.or(stream.stream_number);
+        });
     }
 
     /// Its streams as listed, a stream each way when none are, no more
@@ -2023,6 +2084,57 @@ mod tests {
     }
 
     /// It's on unless the file says otherwise, and a file's `false` stays through a write.
+    /// A bound stream's ID counts only with the binding it was found for, and older files have none.
+    #[test]
+    fn a_bound_streams_id_goes_with_its_binding() {
+        let (talker, stream) = (
+            EntityId(0xd011_e5ff_7097_f544),
+            StreamId(0xd011_e597_f544_0001),
+        );
+        let mut input = StreamConfig {
+            bound: Some(binding_text(talker, 1)),
+            ..StreamConfig::new(Direction::In)
+        };
+        assert_eq!(input.bound_stream_id(), None);
+        input.bound_stream = Some(bound_stream_text(talker, 1, stream));
+        assert_eq!(input.bound_stream_id(), Some(stream));
+        let text = toml::to_string(&input).expect("writes");
+        let read: StreamConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(read, input);
+        // Bound elsewhere by hand, as the file may be.
+        input.bound = Some(binding_text(talker, 0));
+        assert_eq!(input.bound_stream_id(), None);
+    }
+
+    /// Outputs keep their stream numbers by name, one an app's older copy left out comes back, and an entity that lists no streams isn't written out for its default ones.
+    #[test]
+    fn outputs_keep_their_stream_numbers() {
+        let output = |name: &str, stream_number| StreamConfig {
+            name: name.into(),
+            stream_number,
+            ..StreamConfig::new(Direction::Out)
+        };
+        let mut entry = EndpointConfig::new("Studio", Some(4));
+        entry.streams = vec![output("B", None), output("C", None)];
+        let held = [
+            output("A", Some(0)),
+            output("B", Some(0x41)),
+            output("C", Some(2)),
+        ];
+        entry.fill_stream_numbers(&held);
+        assert_eq!(entry.streams[0].stream_number, Some(0x41));
+        assert_eq!(entry.streams[1].stream_number, Some(2));
+        entry.keep_stream_numbers(&[output("B", Some(0x81))]);
+        assert_eq!(entry.streams[0].stream_number, Some(0x81));
+
+        let mut unlisted = EndpointConfig::new("Studio", Some(4));
+        unlisted.streams.clear();
+        unlisted.keep_stream_numbers(&[output("A", Some(0)), output("B", Some(1))]);
+        assert!(unlisted.streams.is_empty());
+        unlisted.keep_stream_numbers(&[output("A", Some(0x40)), output("B", Some(1))]);
+        assert_eq!(unlisted.streams.len(), 2);
+    }
+
     #[test]
     fn a_new_stream_id_on_change_is_the_default() {
         let none: Config = toml::from_str("").expect("parses");

@@ -41,3 +41,5 @@ unmaintained = "workspace"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The avb crates from their repository, until the AVB Core fixes are released.
+allow-git = ["https://github.com/scrambletools/avb"]

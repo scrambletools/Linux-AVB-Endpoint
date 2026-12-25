@@ -52,8 +52,7 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 [[package]]
 name = "atdecc"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ff3999004b46140573593250442a4175d2d3dfba72e62e5ea901eef9457fa68"
+source = "git+https://github.com/scrambletools/avb?rev=0cf09d937f14084953835b32b06d74757432a7af#0cf09d937f14084953835b32b06d74757432a7af"
 dependencies = [
  "avb-mrp",
  "avb-net",
@@ -104,8 +103,7 @@ dependencies = [
 [[package]]
 name = "avb-mrp"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "543940f2a082d99f5e9f57e2315a54f494047a549ed4d9b11e79187a817ae0ab"
+source = "git+https://github.com/scrambletools/avb?rev=0cf09d937f14084953835b32b06d74757432a7af#0cf09d937f14084953835b32b06d74757432a7af"
 dependencies = [
  "avb-net",
 ]
@@ -113,8 +111,7 @@ dependencies = [
 [[package]]
 name = "avb-net"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ebdf8cab45b586d99b1c02d925112bb635382117efca87323505810c6208749"
+source = "git+https://github.com/scrambletools/avb?rev=0cf09d937f14084953835b32b06d74757432a7af#0cf09d937f14084953835b32b06d74757432a7af"
 dependencies = [
  "libc",
  "raw-ether",
@@ -138,8 +135,7 @@ dependencies = [
 [[package]]
 name = "avb-stream"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dae20382cab19aebd69b365784d3cdd260c062748dd1ffcaf3df808cd6b223c"
+source = "git+https://github.com/scrambletools/avb?rev=0cf09d937f14084953835b32b06d74757432a7af#0cf09d937f14084953835b32b06d74757432a7af"
 dependencies = [
  "atdecc",
  "avb-mrp",
