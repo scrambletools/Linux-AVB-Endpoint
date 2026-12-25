@@ -19,10 +19,10 @@ use atdecc::stream_format::StreamFormat;
 use avb_net::MacAddress;
 use avb_net::clock::{monotonic_now, precise_sleeps};
 use avb_net::stream::FrameSender;
-use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
 use avb_stream::rvf::{self, Packer, RawFormat};
 use avb_stream::uncertain;
+use avb_stream::{MediaClock, Shaper};
 
 /// AVTP's ethertype, and the VLAN tag's.
 const ETHERTYPE_AVTP: u16 = 0x22f0;
@@ -119,6 +119,11 @@ impl Talker {
     /// The time between two frames, the reservation's slots.
     fn slot(&self) -> Duration {
         self.interval / u32::from(self.interval_frames.max(1))
+    }
+
+    /// What keeps its frames to the reservation.
+    fn shaper(&self) -> Shaper {
+        Shaper::new(self.interval, self.interval_frames, self.max_frame_size)
     }
 
     /// The frames the reservation carries in one picture's time at [`MOST_RATE`]: a picture of more is left out (Basic Video §4).
@@ -259,11 +264,16 @@ impl Drop for Sending {
     }
 }
 
+/// A stream and its reservation: its ID, class interval, frames an interval and frame size.
+type Reserved = (u64, Duration, u16, u16);
+
 /// What the thread keeps from picture to picture.
 #[derive(Default)]
 struct Packing {
     sequence: u8,
-    /// When the next frame may leave, on the monotonic clock.
+    /// The stream's shaper, for the reservation it was made for.
+    shaper: Option<(Reserved, Shaper)>,
+    /// When the next raw picture may start, on the monotonic clock.
     next: Duration,
     /// The last parameter sets H.264 sent, put before a key picture that
     /// comes without them, so a listener can start on any.
@@ -276,6 +286,25 @@ struct Packing {
     /// The frame being built, and its AVTP data unit.
     frame: Vec<u8>,
     avtpdu: Vec<u8>,
+}
+
+impl Packing {
+    /// `talker`'s shaper, a new one where its stream or reservation is another.
+    fn shaper(&mut self, talker: &Talker) -> &mut Shaper {
+        let reserved = (
+            talker.stream_id,
+            talker.interval,
+            talker.interval_frames,
+            talker.max_frame_size,
+        );
+        let (made_for, shaper) = self
+            .shaper
+            .get_or_insert_with(|| (reserved, talker.shaper()));
+        if *made_for != reserved {
+            (*made_for, *shaper) = (reserved, talker.shaper());
+        }
+        shaper
+    }
 }
 
 fn run(
@@ -315,11 +344,11 @@ fn run(
             continue;
         }
         let now = monotonic_now();
-        packing.next = packing.next.max(now);
+        let mut goes = packing.shaper(&talker).ready(now);
         // With an offset, a picture whose last frame would go after its deadline is left out whole, and with H.264 those after it until a key picture; with none, one whose frames before it would take longer than its time ahead.
-        let last_goes = packing.next + talker.slot() * (payloads.len().saturating_sub(1) as u32);
+        let last_goes = goes + talker.slot() * (payloads.len().saturating_sub(1) as u32);
         let missed = if talker.offset.is_zero() {
-            packing.next > now + talker.due_after()
+            goes > now + talker.due_after()
         } else {
             last_goes > talker.deadline(picture.taken)
         };
@@ -360,9 +389,12 @@ fn run(
             cvf::build(&mut packing.avtpdu, &pdu);
             uncertain::mark(&mut packing.avtpdu, clock.uncertain());
             ethernet(&mut packing.frame, &talker, &packing.avtpdu);
-            if !wait_until(packing.next, stop) {
+            if !wait_until(goes, stop) {
                 return;
             }
+            let shaper = packing.shaper(&talker);
+            shaper.sent(goes, monotonic_now());
+            goes = shaper.ready(goes);
             match sender.send(&packing.frame) {
                 Ok(()) => {
                     counts.frames.fetch_add(1, Ordering::Relaxed);
@@ -373,7 +405,6 @@ fn run(
                 }
             }
             packing.sequence = packing.sequence.wrapping_add(1);
-            packing.next += talker.slot();
         }
         if sent_all {
             counts.pictures.fetch_add(1, Ordering::Relaxed);
@@ -384,7 +415,7 @@ fn run(
     }
 }
 
-/// Sends a raw picture line by line across its frame period, the first frame [`RAW_DELAY`] or the talker's offset after it was taken, whichever is later, each line due the transit time after it goes; its start is put back past the last picture's end by up to [`RAW_LEEWAY`], and one later than that, too late to send, or of another size than the format's, is left out. False where told to stop meanwhile.
+/// Sends a raw picture line by line across its frame period, the first frame [`RAW_DELAY`] or the talker's offset after it was taken, whichever is later, each line due the transit time after it goes; its start is put back past the last picture's end by up to [`RAW_LEEWAY`], and one put back further, too far behind its times, or of another size than the format's, is left out. False where told to stop meanwhile.
 #[allow(clippy::too_many_arguments)]
 fn send_raw(
     sender: &FrameSender,
@@ -403,16 +434,26 @@ fn send_raw(
         packing.raw =
             Packer::new(talker.stream_id, raw, transit_ns).map(|packer| (made_for, packer));
     }
+    packing.shaper(talker);
     let Packing {
-        raw, frame, next, ..
-    } = packing;
+        raw,
+        frame,
+        next,
+        shaper: Some((_, shaper)),
+        ..
+    } = packing
+    else {
+        return true;
+    };
     let Some((_, packer)) = raw else {
         counts.dropped.fetch_add(1, Ordering::Relaxed);
         return true;
     };
     let due = picture.taken + raw_offset(talker.offset);
     let first = due.max(*next);
-    if first > due + RAW_LEEWAY || first < monotonic_now() {
+    // Behind its own times by this much, its lines still come in time.
+    let goes = shaper.ready(first).max(monotonic_now());
+    if first > due + RAW_LEEWAY || goes > first + RAW_LEEWAY.min(transit / 2) {
         counts.dropped.fetch_add(1, Ordering::Relaxed);
         return true;
     }
@@ -426,10 +467,12 @@ fn send_raw(
         ethernet(frame, talker, avtpdu);
         uncertain::mark(&mut frame[ETHERNET_LEN..], clock.uncertain());
         last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
-        if !wait_until(last, stop) {
+        let goes = shaper.ready(last);
+        if !wait_until(goes, stop) {
             stopped = true;
             return;
         }
+        shaper.sent(goes, monotonic_now());
         match sender.send(frame) {
             Ok(()) => {
                 counts.frames.fetch_add(1, Ordering::Relaxed);
@@ -725,6 +768,17 @@ mod tests {
         }
         let whole = whole.expect("the picture comes back");
         assert_eq!(h264::nal_units(&whole.data), vec![sps, pps, &idr[..]]);
+    }
+
+    #[test]
+    fn the_shaper_stays_until_the_reservation_changes() {
+        let mut talker = talker(cvf::h264_format());
+        let mut packing = Packing::default();
+        let at = Duration::from_secs(1);
+        packing.shaper(&talker).sent(at, at);
+        assert!(packing.shaper(&talker).ready(at) > at);
+        talker.interval_frames = 2;
+        assert_eq!(packing.shaper(&talker).ready(at), at);
     }
 
     #[test]

@@ -13,10 +13,10 @@ use atdecc::entity::{VideoCluster, VideoClusterFormat};
 use atdecc::stream_format::StreamFormat;
 use avb_net::stream::FrameSender;
 use avb_pipewire::VirtualCamera;
-use avb_stream::MediaClock;
 use avb_stream::cvf::{self, Codec, Pdu, h264, jpeg};
 use avb_stream::rvf::{self, Packer};
 use avb_stream::uncertain;
+use avb_stream::{MediaClock, Shaper};
 use serde::{Deserialize, Serialize};
 
 use crate::mjpeg::{self, Encoder, Planes};
@@ -929,12 +929,13 @@ fn send(
     let mut frame = Vec::with_capacity(18 + FRAME);
     let mut avtpdu = Vec::with_capacity(FRAME);
     let mut sequence = 0u8;
-    let mut next = Duration::ZERO;
     // After an H.264 picture is left out, those that follow wait for a key picture.
     let mut keyless = false;
-    let spacing = target.spacing();
     let mut packer = rvf::raw_format(target.format)
         .and_then(|format| Packer::new(target.stream_id, format, target.transit_ns));
+    let largest = packer.as_ref().map_or(FRAME as u16, Packer::max_frame_size);
+    let mut shaper = Shaper::new(INTERVAL, u16::from(target.interval_frames), largest);
+    let spacing = target.spacing();
     let clock = MediaClock::gptpd(&target.interface);
     let mut raw_next = Duration::ZERO;
     while !stop.load(Ordering::Relaxed) {
@@ -954,7 +955,7 @@ fn send(
                 tag,
                 stop,
             };
-            match sending.picture(packer, lines, *first, raw_next, &clock) {
+            match sending.picture(packer, lines, *first, raw_next, &clock, &mut shaper) {
                 Some(end) => {
                     raw_next = end + spacing;
                     shared.pictures.fetch_add(1, Ordering::Relaxed);
@@ -966,10 +967,9 @@ fn send(
             continue;
         }
         let last = picture.payloads.len().saturating_sub(1);
-        let now = avb_net::clock::monotonic_now();
-        next = next.max(now);
+        let mut goes = shaper.ready(avb_net::clock::monotonic_now());
         // A picture whose last frame would go after its deadline is left out whole (BV-40).
-        if (keyless && !picture.key) || next + spacing * last as u32 > picture.deadline {
+        if (keyless && !picture.key) || goes + spacing * last as u32 > picture.deadline {
             keyless = picture.codec == Codec::H264;
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -999,8 +999,9 @@ fn send(
             frame.extend_from_slice(&0x22f0u16.to_be_bytes());
             frame.extend_from_slice(&avtpdu);
             uncertain::mark(&mut frame[18..], clock.uncertain());
-            std::thread::sleep(next.saturating_sub(avb_net::clock::monotonic_now()));
-            next += spacing;
+            std::thread::sleep(goes.saturating_sub(avb_net::clock::monotonic_now()));
+            shaper.sent(goes, avb_net::clock::monotonic_now());
+            goes = shaper.ready(goes);
             if sender.send(&frame).is_err() {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -1019,7 +1020,7 @@ struct RawSending<'a> {
 }
 
 impl RawSending<'_> {
-    /// Sends a picture's `lines` frame by frame at the times `packer` gives, the first at `first` on the monotonic clock, put back past `after` by up to [`raw::LEEWAY`]; the time its last frame went, or none where it was left out: later than that, too late, or of another size.
+    /// Sends a picture's `lines` frame by frame at the times `packer` gives, the first at `first` on the monotonic clock, put back past `after` by up to [`raw::LEEWAY`], its frames going later where `shaper` holds them; the time its last frame was due to go, or none where it was left out: put back further, too far behind, or of another size.
     fn picture(
         &self,
         packer: &mut Packer,
@@ -1027,9 +1028,13 @@ impl RawSending<'_> {
         first: Duration,
         after: Duration,
         clock: &MediaClock,
+        shaper: &mut Shaper,
     ) -> Option<Duration> {
         let start = first.max(after);
-        if start > first + raw::LEEWAY || start < avb_net::clock::monotonic_now() {
+        // Behind its own times by this much, its lines still come in time.
+        let goes = shaper.ready(start).max(avb_net::clock::monotonic_now());
+        let room = raw::LEEWAY.min(Duration::from_nanos(u64::from(self.target.transit_ns) / 2));
+        if start > first + raw::LEEWAY || goes > start + room {
             return None;
         }
         let offset = clock.locked().then(|| clock.offset());
@@ -1049,7 +1054,9 @@ impl RawSending<'_> {
             frame.extend_from_slice(avtpdu);
             uncertain::mark(&mut frame[18..], clock.uncertain());
             last = Duration::from_nanos(u64::try_from(send_at).unwrap_or(0));
-            std::thread::sleep(last.saturating_sub(avb_net::clock::monotonic_now()));
+            let goes = shaper.ready(last);
+            std::thread::sleep(goes.saturating_sub(avb_net::clock::monotonic_now()));
+            shaper.sent(goes, avb_net::clock::monotonic_now());
             let _ = self.sender.send(&frame);
         });
         fitted.then_some(last)
