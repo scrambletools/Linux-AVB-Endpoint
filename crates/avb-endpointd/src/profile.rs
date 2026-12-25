@@ -15,10 +15,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How often the link and the units are looked at.
+/// How often the units and the link's power are looked at.
 const POLL: Duration = Duration::from_secs(2);
+/// How often the link is, so a stream stops before it comes up again.
+const LINK_POLL: Duration = Duration::from_millis(100);
 
 /// gptpd's unit on `interface`.
 pub fn gptpd_unit(interface: &str) -> String {
@@ -30,6 +32,8 @@ pub fn gptpd_unit(interface: &str) -> String {
 pub struct Link {
     /// The link is up; `None` when the system does not say.
     pub carrier: Option<bool>,
+    /// How often it went up or down, where the system says.
+    pub changes: Option<u64>,
     /// gptpd's unit runs on the interface.
     pub gptpd: bool,
     /// What the interface does about EEE and PAUSE, where the system says.
@@ -257,16 +261,29 @@ pub fn carrier(interface: &str) -> Option<bool> {
     if !nameable(interface) {
         return None;
     }
-    let text = std::fs::read_to_string(format!("/sys/class/net/{interface}/carrier")).ok()?;
-    match text.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
-        _ => None,
+    // An interface that is down itself answers with an error.
+    let path = format!("/sys/class/net/{interface}/carrier");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match text.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        },
+        Err(_) => std::path::Path::new(&path).exists().then_some(false),
     }
 }
 
-/// Looks at the link and the units every few seconds and sends what
-/// changed, until `stop`.
+/// How often `interface`'s link went up or down, where the system says.
+fn carrier_changes(interface: &str) -> Option<u64> {
+    if !nameable(interface) {
+        return None;
+    }
+    let path = format!("/sys/class/net/{interface}/carrier_changes");
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Looks at the link ten times a second, and at the units and the link's
+/// power every few seconds, and sends what changed, until `stop`.
 pub fn watch<T: Send + 'static>(
     interface: String,
     stop: Arc<AtomicBool>,
@@ -276,12 +293,18 @@ pub fn watch<T: Send + 'static>(
     let _ = std::thread::Builder::new()
         .name("link".into())
         .spawn(move || {
-            let mut last = None;
+            let mut last: Option<Link> = None;
+            let mut looked = Instant::now();
             while !stop.load(Ordering::Relaxed) {
+                let slow = last.filter(|_| looked.elapsed() < POLL);
+                if slow.is_none() {
+                    looked = Instant::now();
+                }
                 let link = Link {
                     carrier: carrier(&interface),
-                    gptpd: gptpd_running(&interface),
-                    power: power(&interface),
+                    changes: carrier_changes(&interface),
+                    gptpd: slow.map_or_else(|| gptpd_running(&interface), |link| link.gptpd),
+                    power: slow.map_or_else(|| power(&interface), |link| link.power),
                 };
                 if last != Some(link) {
                     if sender.send(wrap(link)).is_err() {
@@ -289,7 +312,7 @@ pub fn watch<T: Send + 'static>(
                     }
                     last = Some(link);
                 }
-                std::thread::sleep(POLL);
+                std::thread::sleep(LINK_POLL);
             }
         });
 }

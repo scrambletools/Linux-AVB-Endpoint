@@ -754,9 +754,10 @@ wake = "dbus:run.plaa"                                    # the app that sends i
   it offers H.264. A controller's SET_STREAM_FORMAT is taken only while
   no listener is ready, and kept in the file.
 - **Its reservation:** class B, whatever the format, at priority 2 on
-  VLAN 2: frames of up to 1500 octets of AVTP, `interval_frames` (1)
-  each 250 us interval, about 49 Mbit/s each; max transit time 50 ms
-  unless a controller sets another. The daemon declares its Talker
+  VLAN 2, or the priority and VLAN the network declares for class B:
+  frames of up to 1500 octets of AVTP, `interval_frames` (1) each
+  250 us interval, about 49 Mbit/s each; max transit time 50 ms unless
+  a controller sets another. The daemon declares its Talker
   Advertise whenever the output is configured, as it does for audio.
 - **The status** tells the app what it may send: the stream's `talker`
   has `stream_id`, `destination`, `vlan`, `pcp`, `class`,

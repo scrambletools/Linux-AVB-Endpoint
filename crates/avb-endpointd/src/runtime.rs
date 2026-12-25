@@ -25,7 +25,7 @@ use atdecc::{
     ADP_ACMP_MULTICAST, ClockIdentity, EntityId, EntityModelId, Instant, MacAddress, StreamId,
 };
 use avb_mrp::Registration;
-use avb_mrp::msrp::{self, ListenerState, TalkerDeclaration, TalkerFailure};
+use avb_mrp::msrp::{self, Domain, ListenerState, TalkerDeclaration, TalkerFailure};
 use avb_mrp::sharing::{self as sharing_protocol, Hello, Mode, Notice, Refusal, Request};
 use avb_net::Socket;
 use avb_net::stream::FrameSender;
@@ -107,10 +107,6 @@ fn identity_of(entity: &str, model: Option<&str>) -> (Identity, bool) {
         }
     }
 }
-/// Class A's priority; its VLAN is the port's.
-const PRIORITY: u8 = 3;
-/// Class B's priority.
-const CLASS_B_PRIORITY: u8 = 2;
 /// How long after the last MRP from another participant on the port it
 /// is still reported.
 const FOREIGN_MRP_QUIET: Duration = Duration::from_secs(30);
@@ -357,36 +353,35 @@ fn stream_numbers(kept: &[Option<u8>]) -> Vec<u8> {
 struct Reservation {
     max_frame_size: u16,
     max_interval_frames: u16,
+    class_b: bool,
     priority: u8,
+    vlan_id: u16,
 }
 
 impl Reservation {
-    fn of(declaration: &TalkerDeclaration) -> Self {
+    fn of(declaration: &TalkerDeclaration, class_b: bool) -> Self {
         Reservation {
             max_frame_size: declaration.max_frame_size,
             max_interval_frames: declaration.max_interval_frames,
+            class_b,
             priority: declaration.priority,
+            vlan_id: declaration.vlan_id,
         }
     }
 
     /// The bandwidth it asks for, in octets a second: its frames on the
     /// wire each interval of its class.
     fn bandwidth(self) -> u64 {
-        let intervals = if self.priority == CLASS_B_PRIORITY {
-            4000
-        } else {
-            8000
-        };
+        let intervals = if self.class_b { 4000 } else { 8000 };
         msrp::wire_octets(self.max_frame_size) * u64::from(self.max_interval_frames) * intervals
     }
 
-    /// Whether a talker that declared this and now declares `declaration`
+    /// Whether a talker that declared this and now declares `now`
     /// goes on under another stream ID: where its stream grew, which a
     /// bridge polices to the old frame size; or, `any_change`, where it
     /// asks a bridge for anything else, smaller or in another class too,
     /// which a bridge may keep for the stream ID as it was.
-    fn moves_for(self, declaration: &TalkerDeclaration, any_change: bool) -> bool {
-        let now = Reservation::of(declaration);
+    fn moves_for(self, now: Reservation, any_change: bool) -> bool {
         if any_change {
             now != self
         } else {
@@ -410,6 +405,7 @@ struct Retired {
     generation: u8,
     given_up: [Option<Duration>; GENERATIONS as usize],
     declared: TalkerDeclaration,
+    class_b: bool,
 }
 
 impl Retired {
@@ -2329,8 +2325,8 @@ fn log(message: impl AsRef<str>) {
 
 /// The bandwidth a Talker Advertise asks for, in octets a second: its
 /// frames on the wire each interval of its class.
-fn bandwidth(declaration: &TalkerDeclaration) -> u64 {
-    Reservation::of(declaration).bandwidth()
+fn bandwidth(declaration: &TalkerDeclaration, class_b: bool) -> u64 {
+    Reservation::of(declaration, class_b).bandwidth()
 }
 
 /// What a talker sent, for the log.
@@ -2693,10 +2689,11 @@ impl Runtime {
         let since = self.elapsed();
         self.ask_before_advertising(since);
         self.update_discovery();
-        // Every endpoint takes part in class A on VLAN 2, declared once for
+        // Every endpoint takes part in classes A and B, declared once for
         // the port; talkers declare their streams once MAAP gives them
         // addresses.
         self.port.join(since);
+        self.join_vlans();
         if self.lite.is_none() {
             self.port.msrp.leave_all_at(since + TAKE_OVER);
         }
@@ -3023,6 +3020,7 @@ impl Runtime {
                 }
             }
             endpoint.begin(now);
+            endpoint.entity.set_sr_classes(self.port.domains());
             self.endpoints.push(endpoint);
         }
         self.endpoints.sort_by_key(|endpoint| endpoint.place);
@@ -4709,13 +4707,14 @@ impl Runtime {
             .get(usize::from(out.1))?
             .current_format;
         let (_, frames) = endpoint.video_reservation(out.1, self.link_speed);
+        let [_, class_b] = endpoint.entity.sr_classes();
         Some(crate::capture::Target {
             interface: self.interface.clone(),
             source: self.mac,
             destination,
             stream_id: stream_id.0,
-            vlan: VLAN,
-            pcp: CLASS_B_PRIORITY,
+            vlan: class_b.vlan_id,
+            pcp: class_b.priority,
             interval_frames: u8::try_from(frames).unwrap_or(u8::MAX),
             transit_ns: endpoint
                 .entity
@@ -5552,23 +5551,34 @@ impl Runtime {
                         false => {}
                     }
                 }
-                if let Some(carrier) = link.carrier {
-                    let before = last.and_then(|last| last.carrier);
-                    if before != Some(carrier) {
-                        let counter = if carrier { LINK_UP } else { LINK_DOWN };
-                        // Down from not known yet is no change.
-                        if carrier || before.is_some() {
-                            self.interface_counters[counter] += 1;
-                        }
+                let before = last.and_then(|last| last.carrier);
+                // Down and up again between two looks counts too.
+                let flapped = before == Some(true)
+                    && link.carrier == before
+                    && last.is_some_and(|last| last.changes != link.changes);
+                if flapped {
+                    self.interface_counters[LINK_DOWN] += 1;
+                    self.interface_counters[LINK_UP] += 1;
+                }
+                if let Some(carrier) = link.carrier
+                    && before != Some(carrier)
+                {
+                    let counter = if carrier { LINK_UP } else { LINK_DOWN };
+                    // Down from not known yet is no change.
+                    if carrier || before.is_some() {
+                        self.interface_counters[counter] += 1;
                     }
                 }
                 // What the entities advertised while it was down reached no
                 // controller, this computer's own among them.
-                if link.carrier == Some(true)
-                    && last.is_some_and(|last| last.carrier == Some(false))
-                {
+                if flapped || (link.carrier == Some(true) && before == Some(false)) {
                     for endpoint in &mut self.endpoints {
                         endpoint.entity.link_up(now);
+                    }
+                    self.port_up();
+                } else if self.link_down() && before == Some(true) && self.lite.is_none() {
+                    for out in self.outs() {
+                        self.update_talker(out);
                     }
                 }
                 if last.is_none() {
@@ -5696,11 +5706,9 @@ impl Runtime {
         while let Some((destination, pdu)) = self.maap.as_mut().and_then(Maap::poll_transmit) {
             let _ = self.avtp.send(destination, &pdu);
         }
+        self.join_vlans();
         while let Some(pdu) = self.port.msrp.poll_transmit() {
             let _ = self.msrp.send(avb_mrp::MSRP_DESTINATION, &pdu);
-        }
-        while let Some(pdu) = self.port.mvrp.poll_transmit() {
-            let _ = self.mvrp.send(avb_mrp::MVRP_DESTINATION, &pdu);
         }
         handed
     }
@@ -5789,23 +5797,97 @@ impl Runtime {
         self.endpoints[input.0].stream_name(true, input.1)
     }
 
-    /// The priority an output's frames go out on: AVB Lite's, else its SR
-    /// class's, as its format decides.
-    fn priority(&self, out: Out) -> u8 {
-        // Video goes in class B, whatever its format.
-        let class_b = self.endpoints[out.0]
+    /// Whether an output's stream is in class B, as its format decides,
+    /// and video whatever its format.
+    fn class_b(&self, out: Out) -> bool {
+        self.endpoints[out.0]
             .entity
             .model()
             .outputs
             .get(usize::from(out.1))
-            .is_some_and(|stream| stream.class_b() || stream.current_format.is_video());
+            .is_some_and(|stream| stream.class_b() || stream.current_format.is_video())
+    }
+
+    /// The VLAN and priority an output's frames go out on: AVB Lite's,
+    /// else its SR class's as the port declares it.
+    fn tag(&self, out: Out) -> (u16, u8) {
         if self.lite.is_some() {
-            LITE_PRIORITY
-        } else if class_b {
-            CLASS_B_PRIORITY
-        } else {
-            PRIORITY
+            return (self.media_vlan(), LITE_PRIORITY);
         }
+        let domain = self.port.domains()[usize::from(self.class_b(out))];
+        (domain.vlan_id, domain.priority)
+    }
+
+    /// Sends the VLAN joins that wait, before any declaration or frame of
+    /// a stream on them (AVB Core 3.3).
+    fn join_vlans(&mut self) {
+        self.port.mvrp.handle_timeout(self.elapsed());
+        while let Some(pdu) = self.port.mvrp.poll_transmit() {
+            let _ = self.mvrp.send(avb_mrp::MVRP_DESTINATION, &pdu);
+        }
+    }
+
+    /// Puts the endpoints and their streams on the port's SR classes as
+    /// they are now (AVB Core 3.2): a talker on another priority or VLAN
+    /// declares again, `at_once` where no bridge holds the old values.
+    fn follow_domains(&mut self, at_once: bool) {
+        let classes = self.port.domains();
+        for endpoint in &mut self.endpoints {
+            endpoint.entity.set_sr_classes(classes);
+        }
+        if self.lite.is_some() {
+            return;
+        }
+        self.join_vlans();
+        for out in self.outs() {
+            let (vlan_id, priority) = self.tag(out);
+            let output = self.output(out);
+            let moved = output
+                .declared
+                .is_some_and(|before| (before.vlan_id, before.priority) != (vlan_id, priority));
+            // One yet to declare declares the new values.
+            if !moved || output.redeclare_at.is_some() || !self.addressed() {
+                continue;
+            }
+            self.output_mut(out).talker = None;
+            if at_once {
+                self.declare_talker(out);
+            } else {
+                self.withdraw_talker(out);
+                self.redeclare_changed(out);
+            }
+            if self.endpoints[out.0]
+                .out_config(out.1)
+                .capture_device()
+                .is_some()
+            {
+                self.update_capture(out);
+            }
+        }
+    }
+
+    /// The link came up again: the port declares anew, on the classes'
+    /// defaults, each VLAN before a stream on it, and the streams with a
+    /// listener here start again.
+    fn port_up(&mut self) {
+        let since = self.elapsed();
+        self.port.link_up(since);
+        while let Some(registration) = self.port.msrp.poll_event() {
+            self.registration(registration);
+        }
+        self.follow_domains(true);
+        if self.lite.is_some() {
+            return;
+        }
+        self.port.msrp.leave_all_at(since + TAKE_OVER);
+        for out in self.outs() {
+            self.update_talker(out);
+        }
+    }
+
+    /// Whether the system says the link is down.
+    fn link_down(&self) -> bool {
+        self.link.and_then(|link| link.carrier) == Some(false)
     }
 
     /// The Talker Advertise for an output's stream, from its current
@@ -5829,17 +5911,14 @@ impl Runtime {
             let media = avb_stream::media::Media::of(format)?;
             (media.pdu_length() as u16, 1)
         };
+        let (vlan_id, priority) = self.tag(out);
         Some(TalkerDeclaration {
             stream_id: stream_id.0,
             destination,
-            vlan_id: if self.lite.is_some() {
-                self.media_vlan()
-            } else {
-                VLAN
-            },
+            vlan_id,
             max_frame_size,
             max_interval_frames,
-            priority: self.priority(out),
+            priority,
             rank: true,
             accumulated_latency: TALKER_LATENCY,
             failure: None,
@@ -5851,6 +5930,9 @@ impl Runtime {
         let Some(declaration) = self.declaration(out) else {
             return;
         };
+        self.endpoints[out.0]
+            .entity
+            .set_output_vlan(out.1, declaration.vlan_id);
         if self.lite.is_some()
             && let Some(declaration) = self.lite_declaration(out)
         {
@@ -5869,7 +5951,10 @@ impl Runtime {
             return;
         }
         let since = self.elapsed();
-        self.output_mut(out).declared = Some(Reservation::of(&declaration));
+        self.port
+            .talk_on(since, declaration.stream_id, Some(declaration.vlan_id));
+        self.join_vlans();
+        self.output_mut(out).declared = Some(Reservation::of(&declaration, self.class_b(out)));
         self.port.msrp.declare(
             since,
             msrp::attribute::TALKER_ADVERTISE,
@@ -5962,6 +6047,7 @@ impl Runtime {
                     generation: output.generation,
                     given_up,
                     declared,
+                    class_b: self.class_b(out),
                 },
             );
         }
@@ -5999,8 +6085,8 @@ impl Runtime {
             output.given_up = retired.given_up;
             output.given_up[usize::from(generation)] = None;
             // Only under the old stream ID may a bridge still hold the old reservation.
-            output.declared =
-                (generation == retired.generation).then(|| Reservation::of(&retired.declared));
+            output.declared = (generation == retired.generation)
+                .then(|| Reservation::of(&retired.declared, retired.class_b));
             if waits {
                 output.changed_from = Some(leave_alls);
                 output.redeclare_at = output.redeclare_at.map(|_| since + GROWN_MOST);
@@ -6047,9 +6133,10 @@ impl Runtime {
         let any_change = self.config.new_stream_id_on_change;
         let changed = self.lite.is_none()
             && self.declaration(out).is_some_and(|declaration| {
+                let now = Reservation::of(&declaration, self.class_b(out));
                 self.output(out)
                     .declared
-                    .is_some_and(|before| before.moves_for(&declaration, any_change))
+                    .is_some_and(|before| before.moves_for(now, any_change))
             });
         let leave_alls = self.talker_leave_alls;
         let name = self.out_name(out);
@@ -6139,8 +6226,9 @@ impl Runtime {
         for stream_id in due {
             self.shared_held.remove(&stream_id);
             if let Some(declaration) = self.sharers.declaration(stream_id) {
+                let class_b = self.port.is_class_b(declaration.priority);
                 self.shared_bandwidth
-                    .insert(stream_id, bandwidth(&declaration));
+                    .insert(stream_id, bandwidth(&declaration, class_b));
                 self.declare_shared(stream_id);
             }
         }
@@ -6176,6 +6264,7 @@ impl Runtime {
             msrp::attribute::TALKER_ADVERTISE,
             &stream_id.0.to_be_bytes(),
         );
+        self.port.talk_on(since, stream_id.0, None);
         self.output_mut(out).withdrawn_at = Some(since);
         self.endpoints[out.0].entity.set_output_reservation(
             out.1,
@@ -6200,6 +6289,25 @@ impl Runtime {
                 attribute_type: msrp::attribute::LISTENER,
                 value,
             } => self.listener_heard(stream_of(&value), None),
+            Registration::Joined {
+                attribute_type: msrp::attribute::DOMAIN,
+                value,
+                ..
+            } => {
+                if let Some(domain) = self.port.adopt(self.elapsed(), &value) {
+                    log(format!(
+                        "MSRP: the network has class {} on priority {} and VLAN {}, and so do the streams here",
+                        if domain.class_id == Domain::CLASS_A.class_id {
+                            "A"
+                        } else {
+                            "B"
+                        },
+                        domain.priority,
+                        domain.vlan_id,
+                    ));
+                    self.follow_domains(false);
+                }
+            }
             Registration::Joined {
                 attribute_type,
                 value,
@@ -6425,7 +6533,7 @@ impl Runtime {
         };
         let since = self.elapsed();
         let Some(lite) = &self.lite else {
-            let wanted = bandwidth(&declaration);
+            let wanted = bandwidth(&declaration, self.port.is_class_b(declaration.priority));
             let grown = self
                 .shared_bandwidth
                 .get(&stream_id)
@@ -6441,6 +6549,9 @@ impl Runtime {
                 return;
             }
             self.shared_bandwidth.insert(stream_id, wanted);
+            self.port
+                .talk_on(since, stream_id, Some(declaration.vlan_id));
+            self.join_vlans();
             self.port.msrp.declare(
                 since,
                 msrp::attribute::TALKER_ADVERTISE,
@@ -6477,6 +6588,7 @@ impl Runtime {
                 msrp::attribute::TALKER_ADVERTISE,
                 &stream_id.to_be_bytes(),
             );
+            self.port.talk_on(since, stream_id, None);
             return;
         };
         let talker = lite.shared.remove(&stream_id).unwrap_or_default();
@@ -6556,7 +6668,14 @@ impl Runtime {
             .unwrap_or(false);
         let local = self.local_listeners(stream_id.0);
         let listeners = usize::from(remote) + local;
-        let ready = listeners > 0;
+        // Nothing is sent before the VLAN is joined again (AVB Core 3.3).
+        let down = self.link_down();
+        let ready = listeners > 0 && !down;
+        let why = if down {
+            "the link is down"
+        } else {
+            "no listener ready"
+        };
         self.endpoints[out.0].entity.set_output_reservation(
             out.1,
             OutputReservation {
@@ -6596,7 +6715,7 @@ impl Runtime {
                 log(format!("{name}: a listener is ready; its app sends"));
                 self.wake_app(Waking::Output(out));
             } else if !sending && was {
-                log(format!("{name}: no listener ready; its app stops"));
+                log(format!("{name}: {why}; its app stops"));
             }
             return;
         }
@@ -6606,7 +6725,7 @@ impl Runtime {
             self.start_talker(out);
         } else if !ready && let Some(talker) = output.talker.take() {
             log(format!(
-                "{name}: no listener ready, stopping, {}",
+                "{name}: {why}, stopping, {}",
                 sent(&talker.stats())
             ));
         }
@@ -6675,6 +6794,7 @@ impl Runtime {
         } else {
             source
         };
+        let (vlan_id, priority) = self.tag(out);
         let wanted = GroupStream {
             stream_id: stream_id.0,
             destinations: if lite {
@@ -6682,8 +6802,8 @@ impl Runtime {
             } else {
                 vec![destination]
             },
-            vlan_id: if lite { self.media_vlan() } else { VLAN },
-            priority: self.priority(out),
+            vlan_id,
+            priority,
             format,
             max_transit_time: Duration::from_nanos(u64::from(transit)),
             source,
@@ -6863,12 +6983,23 @@ impl Runtime {
             }
         }
         if self.lite.is_none() {
-            let vlan = wanted
-                .and(declaration)
-                .map(|declaration| declaration.vlan_id);
+            let vlan = (!here)
+                .then(|| self.listened_vlan(stream_id, declaration))
+                .flatten();
             self.port.listen_on(since, stream_id, vlan);
         }
         declaration
+    }
+
+    /// The VLAN of a stream listened to here: as its talker declares it,
+    /// or until then as the talker answered an input's probe, joined at
+    /// once so the bridge can send it here (AVB Core 3.3).
+    fn listened_vlan(&self, stream_id: u64, declaration: Option<TalkerDeclaration>) -> Option<u16> {
+        if let Some(declaration) = declaration {
+            return (self.listeners_here(stream_id) > 0).then_some(declaration.vlan_id);
+        }
+        let input = *self.settled_on(stream_id).first()?;
+        Some(self.input_stream(input)?.vlan_id)
     }
 
     /// An input settled on a stream takes its talker's declaration: its
@@ -8102,6 +8233,7 @@ impl Runtime {
         self.ready_remotely.clear();
         self.listener_states.clear();
         self.port.join(since);
+        self.follow_domains(true);
         // Programs running AVB Lite with the port hear it runs AVB, their
         // streams and listening declared by MSRP again; the others, that
         // they can declare and listen again.
@@ -9334,6 +9466,7 @@ fn talker_status(endpoint: &Endpoint, at: u16, link_speed: u32) -> Option<Talker
         .current_format;
     let output = endpoint.outputs.get(usize::from(at))?;
     let (max_frame_size, interval_frames) = endpoint.video_reservation(at, link_speed);
+    let [_, class_b] = endpoint.entity.sr_classes();
     Some(TalkerStatus {
         stream_id: format!("0x{:016x}", stream_id.0),
         destination: if destination == UNADDRESSED {
@@ -9341,8 +9474,8 @@ fn talker_status(endpoint: &Endpoint, at: u16, link_speed: u32) -> Option<Talker
         } else {
             destination.to_string()
         },
-        vlan: VLAN,
-        pcp: CLASS_B_PRIORITY,
+        vlan: class_b.vlan_id,
+        pcp: class_b.priority,
         class: "B".into(),
         max_frame_size,
         interval_frames,
@@ -9398,6 +9531,9 @@ fn stream_of(value: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use crate::is_device_model;
+
+    const PRIORITY: u8 = Domain::CLASS_A.priority;
+    const CLASS_B_PRIORITY: u8 = Domain::CLASS_B.priority;
 
     /// A format chosen at some channels carries over to others in its
     /// packing, AM824 with "or fewer" set or not, but not to another
@@ -9488,7 +9624,7 @@ mod tests {
     fn a_streams_bandwidth_follows_its_frames_and_class() {
         let declared = |format: StreamFormat, priority| {
             let media = avb_stream::media::Media::of(format).unwrap();
-            bandwidth(&TalkerDeclaration {
+            let declaration = TalkerDeclaration {
                 stream_id: 1,
                 destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0x77, 0x40]),
                 vlan_id: VLAN,
@@ -9499,7 +9635,8 @@ mod tests {
                 accumulated_latency: TALKER_LATENCY,
                 failure: None,
                 event: avb_mrp::Event::New,
-            })
+            };
+            bandwidth(&declaration, priority == CLASS_B_PRIORITY)
         };
         let cell_6 = declared(StreamFormat(0x0205_0220_0080_c000), CLASS_B_PRIORITY);
         let cell_7 = declared(StreamFormat(0x0207_0220_0081_8000), CLASS_B_PRIORITY);
@@ -9547,7 +9684,10 @@ mod tests {
         assert_eq!(esp_amp.max_frame_size, 120);
         assert_eq!(esp_amp.priority, CLASS_B_PRIORITY);
         let moves = |before: &TalkerDeclaration, now: &TalkerDeclaration, any_change| {
-            Reservation::of(before).moves_for(now, any_change)
+            let of = |declared: &TalkerDeclaration| {
+                Reservation::of(declared, declared.priority == CLASS_B_PRIORITY)
+            };
+            of(before).moves_for(of(now), any_change)
         };
         // Smaller, in another class: the MOTU's case, which moves only
         // with the option.
@@ -9594,6 +9734,7 @@ mod tests {
             generation: 0,
             given_up: [Some(since), None, None, None],
             declared: pool,
+            class_b: false,
         };
         // The call output, in the pool output's place: the next ID.
         assert_eq!(retired.next_for(&call, since), (1, false));
@@ -9615,6 +9756,7 @@ mod tests {
                 None,
             ],
             declared: pool,
+            class_b: false,
         };
         assert_eq!(churned.next_for(&call, since), (3, false));
         let all_lately = Retired {
@@ -10538,6 +10680,15 @@ mod tests {
             (status.vlan, status.pcp, status.class.as_str()),
             (VLAN, 2, "B")
         );
+        // As the network has class B, once it says so.
+        let class_b = Domain {
+            priority: 4,
+            vlan_id: 5,
+            ..Domain::CLASS_B
+        };
+        device.entity.set_sr_classes([Domain::CLASS_A, class_b]);
+        let there = talker_status(&device, 3, 0).unwrap();
+        assert_eq!((there.vlan, there.pcp, there.class.as_str()), (5, 4, "B"));
         assert_eq!((status.max_frame_size, status.interval_frames), (1500, 1));
         assert_eq!(status.transit_ns, 50_000_000);
         assert_eq!(status.format, "0x030200800000a05a");
@@ -10552,7 +10703,9 @@ mod tests {
         let reservation = Reservation {
             max_frame_size: video::OUTPUT_FRAME_SIZE,
             max_interval_frames: 1,
+            class_b: true,
             priority: CLASS_B_PRIORITY,
+            vlan_id: VLAN,
         };
         assert_eq!(reservation.bandwidth() * 8, 49_376_000);
 
@@ -10676,7 +10829,9 @@ mod tests {
             Some(Reservation {
                 max_frame_size: video::OUTPUT_FRAME_SIZE,
                 max_interval_frames: frames,
+                class_b: true,
                 priority: CLASS_B_PRIORITY,
+                vlan_id: VLAN,
             })
         };
         assert!(falls_back(at(4), Some(ListenerState::AskingFailed)));
