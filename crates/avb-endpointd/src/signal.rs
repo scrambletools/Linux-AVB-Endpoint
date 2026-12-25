@@ -452,7 +452,7 @@ impl Channel {
     }
 
     fn fitted(&self) -> Option<f64> {
-        (self.squares > 0.0).then(|| self.across / self.squares)
+        (self.squares > 0.0).then_some(self.across / self.squares)
     }
 
     /// The tone's frequency, as `c` is twice the cosine of its step.
