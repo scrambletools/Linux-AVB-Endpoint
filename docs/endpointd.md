@@ -186,11 +186,47 @@ The daemon and the apps no longer ship together, so:
       in place, so the journal shows it's in effect after a reboot.
     - The value lasts until the driver starts again. Removing the file
       leaves it as it is; `RX_USECS=3` puts igc's default back.
+  - Where `avb-shaper@` runs, avb-link@ keeps the bands it put in
+    fq_codel's place.
   - The daemon retries the link unit after a refusal, as it retries
     gptpd's start. Today start_link runs once.
   - While the three names can be live, an active avb-, triib- or
     plaa-link@ on the interface counts as already run. Running it again
     would bounce a link whose EEE was on.
+
+- **Shaping the SR classes:** `avb-shaper@<interface>.service` holds
+  class A and class B each to the bandwidth its streams reserve, with the
+  kernel's credit-based shaper (AVB Core 3.4). It is off until someone
+  enables it:
+
+      sudo systemctl enable --now avb-shaper@enp5s0
+
+  - It splits the queue avb-link@ sets into three bands, sent in strict
+    order: class A, class B, then everything else through fq_codel as
+    before. AVTP frames go to a class's band by the priority in their
+    VLAN tag, so frames from any program here are shaped.
+  - The daemon tells it, over `/run/avb-shaper/<interface>/socket`, what
+    the streams with a listener reserve: its own, and those of programs
+    sharing the port. The rate goes up before a stream starts and comes
+    down after it stops. As a switch moves a class to another priority,
+    the band follows.
+  - A class that reserves nothing has no filter, so AVB Lite's streams,
+    which MSRP doesn't reserve, go with everything else.
+  - It refuses more than 75% of the link for both classes, or both on
+    one priority. The classes then go unshaped and the daemon's log says
+    why. They also go unshaped while no daemon is connected.
+  - Every 5 s the daemon tells it again, and it puts the bands back if
+    something else replaced them.
+  - The kernel counts credit in whole octets, which cost a stream of
+    small frames more than it had to spare, so each class gets one octet
+    a frame more than it reserves. Under a constant overload that let
+    the smallest audio frames go 1.2% over their reservation. A class may
+    save credit for 125 us, as the kernel's timer can release a frame
+    late.
+  - It runs as root with only CAP_NET_ADMIN. Any program on this computer
+    may connect to it, as any may open raw sockets through avb-netraw.
+  - Starting or stopping it replaces the queue, which can lose the frames
+    waiting there. Stopping it puts fq_codel back.
 
 ## Files
 
@@ -1236,7 +1272,7 @@ The link units stay as they are.
   - `crates/avb-endpointd`, the library on crates.io and the daemon
     behind its feature, and `crates/avb-pipewire` (from triib-endpointd
     and triib-pipewire);
-  - the `avb-netraw` helper;
+  - the `avb-netraw` helper and the `avb-shaper` service;
   - the user unit, the link units and their polkit rule;
   - Arch, Debian and Fedora packages, released as gptpd is.
 - **Dependencies:** the package depends on gptpd, rtkit and PipeWire. It
@@ -1267,6 +1303,11 @@ The link units stay as they are.
   script as systemd would, with ethtool, tc and ip standing in. CI runs
   it on the repository's unit, and each package's test on the one it
   installed.
+- **Class shaping:** `scripts/smoke/classes.sh` runs avb-shaper beside two
+  daemons in a namespace and checks the rates, a burst's spacing on the
+  wire, refusals, and that nothing stays behind. With `SHAPER=1`,
+  `scripts/smoke/domains.sh` checks that it follows a switch's priority
+  and sends nothing stale after the link was down.
 - **One host:**
   - triib's entities beside the default entity on one daemon;
   - an older plaa's entity at 0x70 holding the default off the network;

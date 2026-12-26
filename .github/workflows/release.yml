@@ -99,10 +99,10 @@ jobs:
         id: build
         run: |
           if [ -n "$TARGET" ]; then
-            cargo build --release --locked -p avb-endpointd --features daemon -p avb-netraw --target "$TARGET"
+            cargo build --release --locked -p avb-endpointd --features daemon -p avb-netraw -p avb-shaper --target "$TARGET"
             echo "binaries=target/$TARGET/release" >>"$GITHUB_OUTPUT"
           else
-            cargo build --release --locked -p avb-endpointd --features daemon -p avb-netraw
+            cargo build --release --locked -p avb-endpointd --features daemon -p avb-netraw -p avb-shaper
             echo "binaries=target/release" >>"$GITHUB_OUTPUT"
           fi
         env:
@@ -118,7 +118,7 @@ jobs:
             run=qemu-riscv64-static objdump=$GNU-objdump
           fi
           $run "$BINARIES/avb-endpointd" --version
-          needed=$(for binary in "$BINARIES/avb-endpointd" "$BINARIES/avb-netraw"; do
+          needed=$(for binary in "$BINARIES/avb-endpointd" "$BINARIES/avb-netraw" "$BINARIES/avb-shaper"; do
             $objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//'
           done | sort -V | tail -1)
           declared=$(sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p' packaging/nfpm.yaml)

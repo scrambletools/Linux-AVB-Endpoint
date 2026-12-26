@@ -13,6 +13,8 @@
 #
 #   scripts/smoke/domains.sh [target folder]
 #
+# With SHAPER=1 it runs avb-shaper too, which must follow the priority.
+#
 # Needs unshare, ip and python3. Build first, with
 # `cargo build -p avb-endpointd --features daemon --bin avb-endpointd
 # --examples`.
@@ -39,7 +41,7 @@ cp "$root"/packaging/linux/models/* "$work/data/avb-endpointd/models/"
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /run
 mkdir /run/gptpd
-ip link add v0 type veth peer name v1
+ip link add v0 numtxqueues 1 type veth peer name v1
 ip link set v0 up && ip link set v1 up
 export XDG_CONFIG_HOME=$work/config XDG_RUNTIME_DIR=$work/run XDG_DATA_HOME=$work/data
 export DBUS_SESSION_BUS_ADDRESS=disabled:
@@ -308,6 +310,12 @@ EOF
 
 "$target/examples/fake_gptpd" /run/gptpd v0 &
 gptpd=$!
+if [ -n "${SHAPER:-}" ]; then
+    PATH="$PATH:/usr/sbin:/sbin"
+    tc qdisc replace dev v0 root fq_codel
+    "$target/avb-shaper" v0 >"$work/shaper.log" 2>&1 &
+    shaper=$!
+fi
 "$bin" --interface v0 >"$work/v0.log" 2>&1 &
 daemon=$!
 python3 -I "$work/switch.py"
@@ -315,6 +323,11 @@ failed=$?
 kill "$daemon"
 wait "$daemon"
 kill "$gptpd"
+if [ -n "${SHAPER:-}" ]; then
+    kill "$shaper"
+    cat "$work/shaper.log"
+    grep -q "class A at .* on priority 4" "$work/shaper.log" || failed=1
+fi
 if [ "$failed" -ne 0 ]; then
     echo "== v0"
     cat "$work/v0.log"

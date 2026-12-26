@@ -55,6 +55,7 @@ use crate::ring::serve::{Answer, Binds, Request as AppRequest, Ring, Rings, Serv
 use crate::ring::{
     AppAnswer, AppAsk, AppEntity, AppStream, Asked, NetEntity, Remote, Settled, StreamRef,
 };
+use crate::shaper::{self, Shaper};
 use crate::sharing::{self, Server, Sharers};
 use crate::signal;
 use crate::status::{
@@ -372,8 +373,13 @@ impl Reservation {
     /// The bandwidth it asks for, in octets a second: its frames on the
     /// wire each interval of its class.
     fn bandwidth(self) -> u64 {
+        msrp::wire_octets(self.max_frame_size) * self.frames()
+    }
+
+    /// The frames it asks for each second.
+    fn frames(self) -> u64 {
         let intervals = if self.class_b { 4000 } else { 8000 };
-        msrp::wire_octets(self.max_frame_size) * u64::from(self.max_interval_frames) * intervals
+        u64::from(self.max_interval_frames) * intervals
     }
 
     /// Whether a talker that declared this and now declares `now`
@@ -2140,6 +2146,8 @@ pub struct Runtime {
     /// programs sharing it.
     sharing: Option<Server>,
     sharers: Sharers,
+    /// The service that shapes the port's SR classes, where it runs.
+    shaper: Shaper,
     stop: Arc<AtomicBool>,
     inputs: Receiver<Input>,
     last_report: Clock,
@@ -2579,6 +2587,7 @@ impl Runtime {
             port_listeners: HashMap::new(),
             sharing,
             sharers: Sharers::default(),
+            shaper: Shaper::new(&interface),
             stop,
             inputs,
             last_report: Clock::now(),
@@ -2708,6 +2717,7 @@ impl Runtime {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.turn();
+            self.settle_classes();
             self.update_runs();
             self.write_meters();
             self.wake_waiting_videos();
@@ -5926,6 +5936,70 @@ impl Runtime {
         })
     }
 
+    /// What each SR class's streams with a listener reserve: ours, and the programs' sharing the port.
+    fn reserved_classes(&self) -> [shaper::Class; 2] {
+        let mut classes = self.port.domains().map(|domain| shaper::Class {
+            priority: domain.priority,
+            ..Default::default()
+        });
+        if self.lite.is_some() || self.link_down() {
+            return classes;
+        }
+        let ours = self.outs().into_iter().filter_map(|out| {
+            let output = self.output(out);
+            let (stream_id, _) = self.endpoints[out.0].entity.output_stream(out.1)?;
+            let ready = output.redeclare_at.is_none()
+                && (self.ready_remotely.get(&stream_id.0) == Some(&true)
+                    || self.local_listeners(stream_id.0) > 0);
+            output.declared.filter(|_| ready)
+        });
+        let programs = self.sharers.streams().into_iter().filter_map(|stream_id| {
+            let ready = self
+                .listener_states
+                .get(&stream_id)
+                .is_some_and(|state| state.ready())
+                || self.local_listeners(stream_id) > 0;
+            let declaration = self.sharers.declaration(stream_id).filter(|_| ready)?;
+            let class_b = self.port.is_class_b(declaration.priority);
+            Some(Reservation::of(&declaration, class_b))
+        });
+        for reservation in ours.chain(programs) {
+            classes[usize::from(reservation.class_b)].add(
+                msrp::wire_octets(reservation.max_frame_size),
+                reservation.frames(),
+            );
+        }
+        classes
+    }
+
+    /// Has the classes shaped for a stream about to start, before its first frame.
+    fn raise_classes(&mut self) {
+        if self.shaper.listens() {
+            let said = self.shaper.raise(self.reserved_classes());
+            self.shaper_said(said);
+        }
+    }
+
+    /// Has the classes shaped to what they reserve now.
+    fn settle_classes(&mut self) {
+        if self.shaper.listens() {
+            let said = self.shaper.settle(self.reserved_classes());
+            self.shaper_said(said);
+        }
+    }
+
+    fn shaper_said(&self, said: Option<shaper::Said>) {
+        let unit = format!("avb-shaper@{}", self.interface);
+        match said {
+            Some(shaper::Said::Found) => log(format!("{unit} shapes the SR classes")),
+            Some(shaper::Said::Gone) => log(format!("{unit} went, so the SR classes go unshaped")),
+            Some(shaper::Said::Refused(why)) => {
+                log(format!("{unit} leaves the SR classes unshaped: {why}"));
+            }
+            None => {}
+        }
+    }
+
     fn declare_talker(&mut self, out: Out) {
         let Some(declaration) = self.declaration(out) else {
             return;
@@ -6632,6 +6706,7 @@ impl Runtime {
                 _ => ListenerState::Ready,
             })
         };
+        self.raise_classes();
         self.sharers.tell_listener(stream_id, state);
     }
 
@@ -6683,6 +6758,9 @@ impl Runtime {
                 registering: true,
             },
         );
+        if ready {
+            self.raise_classes();
+        }
         let addressed = self.addressed();
         let name = self.out_name(out);
         // A video output's app sends its pictures while a listener is

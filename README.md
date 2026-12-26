@@ -21,6 +21,7 @@ computer, with a stereo output, "Playback", and a stereo input,
 | [`avb-pipewire`](crates/avb-pipewire) | The PipeWire playback and recording devices the daemon gives its streams |
 | [`avb-media`](crates/avb-media) | Media on an AVB network for apps such as plaa and foon: a Milan controller, a talker sending what plays, video watched and sent, and the call streams' sound. On Linux it goes through the daemon's entity, on a Mac through an entity of the app's own |
 | [`avb-netraw`](crates/avb-netraw) | A small helper, the only program granted `CAP_NET_RAW`, that opens raw Ethernet sockets for the daemon and for apps' controllers |
+| [`avb-shaper`](crates/avb-shaper) | A small root service, off until enabled, that holds each SR class on an interface to the bandwidth its streams reserve |
 
 The protocol and stream crates they build on, `atdecc`, `avb-net`,
 `avb-mrp` and `avb-stream`, come from

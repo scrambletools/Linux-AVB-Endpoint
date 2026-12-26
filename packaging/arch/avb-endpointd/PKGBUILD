@@ -28,7 +28,7 @@ build() {
     cd "$(_srcdir)"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    cargo build --frozen --release -p avb-endpointd --features daemon -p avb-netraw
+    cargo build --frozen --release -p avb-endpointd --features daemon -p avb-netraw -p avb-shaper
 }
 
 check() {

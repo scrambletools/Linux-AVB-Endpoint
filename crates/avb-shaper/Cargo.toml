@@ -1,0 +1,16 @@
+[package]
+name = "avb-shaper"
+description = "A small root service that shapes an interface's SR classes with the kernel's credit-based shaper, at the rates avb-endpointd reserves"
+version = "0.1.0"
+categories = ["network-programming"]
+keywords = ["avb", "tsn", "shaper", "cbs"]
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Not on crates.io: packages build it from the release tag.
+publish = false
+
+[lints]
+workspace = true

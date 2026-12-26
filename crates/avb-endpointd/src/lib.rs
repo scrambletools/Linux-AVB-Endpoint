@@ -51,6 +51,8 @@ pub mod ring;
 #[cfg(feature = "daemon")]
 pub mod runtime;
 #[cfg(feature = "daemon")]
+mod shaper;
+#[cfg(feature = "daemon")]
 pub mod sharing;
 #[cfg(feature = "daemon")]
 pub mod signal;

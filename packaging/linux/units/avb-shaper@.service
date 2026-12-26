@@ -1,0 +1,34 @@
+[Unit]
+Description=Credit-based shaping of the SR classes on %i for AVB entities
+Documentation=https://github.com/scrambletools/Linux-AVB-Endpoint/blob/main/docs/endpointd.md
+Requires=avb-link@%i.service
+After=avb-link@%i.service
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+
+# Off until someone enables it. avb-endpointd tells it over a socket what
+# each class reserves. As it stops, however it stops, the interface's
+# queue goes back to what avb-link@ sets.
+[Service]
+Type=exec
+ExecStart=/usr/lib/avb-endpointd/avb-shaper %i
+ExecStopPost=/usr/lib/avb-endpointd/avb-shaper --remove %i
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=avb-shaper/%i
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

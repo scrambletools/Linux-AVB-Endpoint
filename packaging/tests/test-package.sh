@@ -18,9 +18,11 @@ fail() {
 
 files="/usr/bin/avb-endpointd
 /usr/lib/avb-endpointd/avb-netraw
+/usr/lib/avb-endpointd/avb-shaper
 /usr/lib/systemd/user/avb-endpointd@.service
 /usr/lib/systemd/system/avb-link@.service
 /usr/lib/systemd/system/avb-link-reset@.service
+/usr/lib/systemd/system/avb-shaper@.service
 /usr/share/polkit-1/rules.d/50-avb-link.rules
 /usr/share/avb-endpointd/models/avb-endpointd.toml
 /usr/share/avb-endpointd/models/scramble-vendor.png
@@ -69,7 +71,9 @@ case $caps in
 *) fail "avb-netraw holds no CAP_NET_RAW: $caps" ;;
 esac
 [ -z "$(getcap /usr/bin/avb-endpointd)" ] || fail "the daemon holds a capability"
-for binary in /usr/bin/avb-endpointd /usr/lib/avb-endpointd/avb-netraw; do
+[ -z "$(getcap /usr/lib/avb-endpointd/avb-shaper)" ] || fail "avb-shaper holds a capability"
+for binary in /usr/bin/avb-endpointd /usr/lib/avb-endpointd/avb-netraw \
+    /usr/lib/avb-endpointd/avb-shaper; do
     if ldd "$binary" | grep 'not found'; then
         fail "$binary misses a shared library"
     fi

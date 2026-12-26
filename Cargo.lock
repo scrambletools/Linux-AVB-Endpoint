@@ -133,6 +133,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "avb-shaper"
+version = "0.1.0"
+
+[[package]]
 name = "avb-stream"
 version = "0.8.0"
 source = "git+https://github.com/scrambletools/avb?rev=34f9e04c6a25291e224b1812271e89597abd0603#34f9e04c6a25291e224b1812271e89597abd0603"

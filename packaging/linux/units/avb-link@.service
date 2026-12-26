@@ -40,7 +40,8 @@ Before=gptpd@%i.service
 # needs its root named to reach the first one's, which replaces what
 # each holds, so it is left alone where it is set already. A card with
 # one queue has fq_codel at its root. An fq_codel already there is kept,
-# and anything else, such as the fq older link units set, is replaced.
+# and so are the bands avb-shaper@ puts there, handle a0b0; anything
+# else, such as the fq older link units set, is replaced.
 #
 # Interrupt moderation is opt-in: where /etc/avb-link/<interface>.conf
 # sets RX_USECS, the interface's rx-usecs is set to it, RX_USECS=0 for
@@ -87,11 +88,11 @@ ExecStart=/bin/sh -c '\
         tc qdisc show dev "$$1" 2>/dev/null | grep -q "^qdisc mq 1: root" \
             || tc qdisc replace dev "$$1" root handle 1: mq 2>/dev/null; \
         tc qdisc show dev "$$1" 2>/dev/null \
-            | grep -Eq "^qdisc fq_codel [0-9a-f]+: parent 1:1 " \
+            | grep -Eq "^qdisc (fq_codel [0-9a-f]+|prio a0b0): parent 1:1 " \
             || tc qdisc replace dev "$$1" parent 1:1 fq_codel 2>/dev/null; \
     elif [ $$queues -eq 1 ]; then \
         tc qdisc show dev "$$1" 2>/dev/null \
-            | grep -Eq "^qdisc fq_codel [0-9a-f]+: root " \
+            | grep -Eq "^qdisc (fq_codel [0-9a-f]+|prio a0b0): root " \
             || tc qdisc replace dev "$$1" root fq_codel 2>/dev/null; \
     fi; \
     for queue in /sys/class/net/"$$1"/queues/tx-*; do \
