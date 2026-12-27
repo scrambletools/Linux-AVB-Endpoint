@@ -89,17 +89,18 @@ fn shape(queues: &mut Queues, line: &str) -> Result<String, String> {
         return Err(why);
     }
     queues.apply(request, speed)?;
-    let slopes = request.slopes(speed);
+    let rates = request.rates(speed);
     let what: Vec<String> = request
         .classes
         .iter()
-        .zip(slopes)
+        .zip(rates)
         .zip(["A", "B"])
         .filter(|((class, _), _)| class.reserves())
-        .map(|((class, slopes), name)| {
+        .map(|((class, rate), name)| {
             format!(
                 "class {name} at {} kbit/s on priority {}",
-                slopes.idle, class.priority
+                rate.bits.div_ceil(1000),
+                class.priority
             )
         })
         .collect();

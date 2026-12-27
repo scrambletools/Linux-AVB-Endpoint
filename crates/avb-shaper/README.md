@@ -2,10 +2,11 @@
 
 The service behind `avb-shaper@<interface>`, for
 [avb-endpointd](https://crates.io/crates/avb-endpointd) on Linux. It
-shapes the frames of SR class A and class B on an interface with the
-kernel's credit-based shaper (`sch_cbs`), each class at the bandwidth its
-streams reserve (AVB Core 3.4). Only root may change an interface's
-queues, so the daemon, an ordinary program, asks this service.
+shapes the frames of SR class A and class B on an interface, each class
+at the bandwidth its streams reserve, with a credit-based shaper (AVB
+Core 3.4) made from the kernel's `sch_htb`. Only root may change an
+interface's queues, so the daemon, an ordinary program, asks this
+service.
 
 It is off until someone enables it:
 

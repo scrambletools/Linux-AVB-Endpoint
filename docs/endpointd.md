@@ -195,9 +195,9 @@ The daemon and the apps no longer ship together, so:
     would bounce a link whose EEE was on.
 
 - **Shaping the SR classes:** `avb-shaper@<interface>.service` holds
-  class A and class B each to the bandwidth its streams reserve, with the
-  kernel's credit-based shaper (AVB Core 3.4). It is off until someone
-  enables it:
+  class A and class B each to the bandwidth its streams reserve, with a
+  credit-based shaper in the kernel (AVB Core 3.4). It is off until
+  someone enables it:
 
       sudo systemctl enable --now avb-shaper@enp5s0
 
@@ -217,12 +217,14 @@ The daemon and the apps no longer ship together, so:
     why. They also go unshaped while no daemon is connected.
   - Every 5 s the daemon tells it again, and it puts the bands back if
     something else replaced them.
-  - The kernel counts credit in whole octets, which cost a stream of
-    small frames more than it had to spare, so each class gets one octet
-    a frame more than it reserves. Under a constant overload that let
-    the smallest audio frames go 1.2% over their reservation. A class may
-    save credit for 125 us, as the kernel's timer can release a frame
-    late.
+  - Each class's shaper is the kernel's `sch_htb` with one class, which
+    gains credit at the reserved rate, spends it as a frame leaves and
+    waits while it is below zero. The kernel's own `sch_cbs` counts
+    credit in whole octets and drops the fraction each time any frame
+    passes, so beside other traffic it sends a class too slowly and its
+    frames pile up.
+  - A class may save credit for 125 us, as the kernel's timer can release
+    a frame late.
   - It runs as root with only CAP_NET_ADMIN. Any program on this computer
     may connect to it, as any may open raw sockets through avb-netraw.
   - Starting or stopping it replaces the queue, which can lose the frames
@@ -1304,10 +1306,11 @@ The link units stay as they are.
   it on the repository's unit, and each package's test on the one it
   installed.
 - **Class shaping:** `scripts/smoke/classes.sh` runs avb-shaper beside two
-  daemons in a namespace and checks the rates, a burst's spacing on the
-  wire, refusals, and that nothing stays behind. With `SHAPER=1`,
-  `scripts/smoke/domains.sh` checks that it follows a switch's priority
-  and sends nothing stale after the link was down.
+  daemons in a namespace and checks the rates, that no frames pile up
+  beside other traffic, a burst's spacing on the wire, refusals, and that
+  nothing stays behind. With `SHAPER=1`, `scripts/smoke/domains.sh`
+  checks that it follows a switch's priority and sends nothing stale
+  after the link was down.
 - **One host:**
   - triib's entities beside the default entity on one daemon;
   - an older plaa's entity at 0x70 holding the default off the network;

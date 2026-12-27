@@ -1,9 +1,9 @@
 [package]
 name = "avb-shaper"
-description = "A small root service that shapes an interface's SR classes with the kernel's credit-based shaper, at the rates avb-endpointd reserves"
+description = "A small root service that shapes an interface's SR classes with credit-based shapers in the kernel, at the rates avb-endpointd reserves"
 version = "0.1.0"
 categories = ["network-programming"]
-keywords = ["avb", "tsn", "shaper", "cbs"]
+keywords = ["avb", "tsn", "shaper"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

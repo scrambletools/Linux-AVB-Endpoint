@@ -1,4 +1,4 @@
-//! Shapes an interface's SR classes with the kernel's credit-based shaper,
+//! Shapes an interface's SR classes with credit-based shapers in the kernel,
 //! at the rates avb-endpointd reserves (AVB Core 3.4). It runs as root, as
 //! `avb-shaper@<interface>`, since only root may change an interface's
 //! queues.
@@ -51,6 +51,6 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("avb-shaper is for Linux, whose kernel has a credit-based shaper");
+    eprintln!("avb-shaper is for Linux, whose kernel does the shaping");
     std::process::exit(2);
 }

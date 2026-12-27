@@ -2,13 +2,14 @@
 # Smoke test, no root needed: that avb-shaper holds an SR class to what
 # its streams reserve (AVB Core 3.4). In a user and network namespace, two
 # daemons on the two ends of a veth pair, a stand-in for gptpd, and
-# avb-shaper on the first's end: its two outputs stream to the second's
-# inputs. It checks that the class's rate is the two streams' together,
-# that their frames go through it and don't pile up, that a burst in the class leaves at
-# that rate while other frames go at once, that the bands come back after
-# something else replaces them, that too large a request is refused, and
-# that the daemon and the service leave nothing behind as they stop. No
-# PipeWire runs. It wants a computer that is not busy.
+# avb-shaper on the first's end: its three outputs, two of class A and
+# one of class B, stream to the second's inputs. It checks that each
+# class's rate is its streams' together, that their frames go through it
+# and don't pile up, even beside other traffic, that a burst in a class
+# leaves at that rate while other frames go at once, that the bands come
+# back after something else replaces them, that too large a request is
+# refused, and that the daemon and the service leave nothing behind as
+# they stop. No PipeWire runs. It wants a computer that is not busy.
 #
 #   scripts/smoke/classes.sh [target folder]
 #
@@ -71,6 +72,14 @@ direction = "out"
 name = "Second"
 channels = 8
 audio = "silence"
+
+[[endpoint.stream]]
+direction = "out"
+name = "Class B"
+channels = 2
+audio = "silence"
+format = "0x020502200080c000"
+class = "B"
 EOF
 cat >"$work/config/avb-endpointd/v1.toml" <<EOF
 destinations = "pinned"
@@ -93,6 +102,14 @@ name = "Second"
 channels = 8
 audio = "discard"
 bound = "$talker:1"
+
+[[endpoint.stream]]
+direction = "in"
+name = "Class B"
+channels = 2
+audio = "discard"
+format = "0x020502200080c000"
+bound = "$talker:2"
 EOF
 cat >"$work/check.py" <<'EOF'
 import os, re, signal, socket, struct, subprocess, sys, time
@@ -108,9 +125,10 @@ def tc(*words):
     return subprocess.run(("tc",) + words, capture_output=True, text=True, check=True).stdout
 
 
-def rate():
-    found = re.search(r"qdisc cbs a0b1: .* idleslope (\d+) ", tc("qdisc", "show", "dev", "v0"))
-    return int(found[1]) if found else None
+def rate(name):
+    """What a class's shaper gains, in bits a second."""
+    found = re.search(rf"class htb a0b{name}:1 root .* rate (\d+)([KM]?)bit ", tc("class", "show", "dev", "v0"))
+    return int(found[1]) * {"": 1, "K": 10**3, "M": 10**6}[found[2]] if found else None
 
 
 def filters():
@@ -119,14 +137,23 @@ def filters():
     return re.findall(r"match ([0-9a-f]{8})/e000ffff", tc("filter", "show", "dev", "v0", "parent", "a0b0:"))
 
 
-def sent():
+def band(name, line):
     shown = tc("-s", "qdisc", "show", "dev", "v0")
-    return int(re.search(r"qdisc cbs a0b1:.*\n Sent \d+ bytes (\d+) pkt", shown)[1])
+    return int(re.search(rf"qdisc htb a0b{name}:.*\n{line}", shown)[1])
+
+
+def sent(name):
+    return band(name, r" Sent \d+ bytes (\d+) pkt")
 
 
 def waiting():
-    shown = tc("-s", "qdisc", "show", "dev", "v0")
-    return int(re.search(r"qdisc cbs a0b1:.*\n.*\n backlog \S+ (\d+)p", shown)[1])
+    """The frames class A holds, and class B."""
+    return [band(name, r".*\n backlog \S+ (\d+)p") for name in (1, 2)]
+
+
+def settled():
+    """What each class usually holds."""
+    return [sorted(held)[10] for held in zip(*(waiting() for _ in range(21)))]
 
 
 def until(what, check, most):
@@ -138,10 +165,10 @@ def until(what, check, most):
     sys.exit(f"FAIL: {what}\n" + tc("-s", "qdisc", "show", "dev", "v0"))
 
 
-def counted(channels):
-    """A 48 kHz stream's kbit/s as avb-shaper sets it, six 32-bit samples a frame."""
-    octets = 24 + 6 * 4 * channels
-    return (max(octets + 22, 68) + 21 - 23) * 8 * 8
+def reserved(channels, samples, frames):
+    """A 48 kHz stream's bits a second on the wire, 32-bit samples."""
+    octets = 24 + samples * 4 * channels
+    return (max(octets + 22, 68) + 21) * 8 * frames
 
 
 def frame(priority):
@@ -176,34 +203,59 @@ def burst(priority):
     return (times[-1] - times[0]) / 1e6
 
 
-both = counted(2) + counted(8)
-shaped = lambda: rate() == both and filters() == ["600022f0"]
-until(f"class A is not at {both} kbit/s", shaped, 40)
-print(f"class A is at {both} kbit/s for two streams")
+a = reserved(2, 6, 8000) + reserved(8, 6, 8000)
+b = reserved(2, 12, 4000)
+shaped = lambda: (rate(1), rate(2)) == (a, b) and filters() == ["600022f0", "400022f0"]
+until(f"the classes are not at {a} and {b} bits a second", shaped, 40)
+print(f"class A is at {a // 1000} kbit/s for two streams, class B at {b // 1000} for one")
 
-before, start, most = sent(), clock(), 0
-while clock() < start + 1:
-    most = max(most, waiting())
-    time.sleep(0.02)
-through = (sent() - before) / (clock() - start)
-print(f"{through:.0f} frames a second go through it, with at most {most} waiting")
-if not 15500 < through < 16500:
-    sys.exit("FAIL: the streams' frames don't go through class A's shaper")
+before, start = [sent(1), sent(2)], clock()
+time.sleep(1)
+through = [(sent(name) - was) / (clock() - start) for name, was in zip((1, 2), before)]
+print("{:.0f} and {:.0f} frames a second go through them".format(*through))
+if not (15500 < through[0] < 16500 and 3800 < through[1] < 4200):
+    sys.exit("FAIL: the streams' frames don't go through their class's shaper")
+
+
+def catches_up(what):
+    left = settled()
+    print(f"{what} {left[0]} frames of class A wait and {left[1]} of class B")
+    if max(left) > 3:
+        sys.exit("FAIL: a class does not keep up")
+
+
 hold = clock() + 0.001
 os.kill(daemon, signal.SIGSTOP)
 while clock() < hold:
     pass
 os.kill(daemon, signal.SIGCONT)
 time.sleep(1)
-left = sorted(waiting() for _ in range(21))[10]
-print(f"a second after a 1 ms stop {left} frames wait")
-if left > 2:
-    sys.exit("FAIL: the class does not catch up")
+catches_up("a second after a 1 ms stop")
+
+# Other traffic must not slow the classes.
+other = """
+import socket, time
+out = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+out.bind(("v0", 0x88B5))
+frame, sent, end = b"\\2" + bytes(5) + b"\\2" + bytes(5) + b"\\x88\\xb5" + bytes(50), 0, time.monotonic() + 5
+while time.monotonic() < end:
+    for _ in range(100):
+        out.send(frame)
+    sent += 100
+print(sent // 5)
+"""
+beside = subprocess.Popen((sys.executable, "-I", "-c", other), stdout=subprocess.PIPE, text=True)
+time.sleep(4)
+catches_up("beside other traffic")
+rate_beside = int(beside.communicate()[0])
+print(f"the other traffic was {rate_beside} frames a second")
+if rate_beside < 20000:
+    sys.exit("FAIL: too little other traffic to tell")
 
 os.kill(daemon, signal.SIGSTOP)
 took = burst(3)
 os.kill(daemon, signal.SIGCONT)
-least = (COUNT - 1) * len(frame(3)) * 8 / both
+least = (COUNT - 1) * (len(frame(3)) + 24) * 8 * 1000 / a
 print(f"{COUNT} frames at once in class A took {took:.1f} ms; at its rate they take {least:.1f} ms")
 if not 0.95 * least < took < 1.3 * least:
     sys.exit("FAIL: class A does not leave at its rate")
@@ -277,4 +329,4 @@ if [ "$failed" -ne 0 ]; then
 fi
 cat "$work/shaper.log"
 grep avb-shaper "$work/v0.log"
-echo "ok: class A went no faster than its streams reserve, and nothing stayed behind"
+echo "ok: the classes went at what their streams reserve, and nothing stayed behind"

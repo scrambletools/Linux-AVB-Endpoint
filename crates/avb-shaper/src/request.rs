@@ -1,14 +1,12 @@
 //! What a program asks for: the bandwidth each SR class reserves.
 
 /// The octets a frame takes on the wire that the kernel doesn't count: its preamble, check sequence and gap.
-const UNCOUNTED: u64 = 24;
-/// What the kernel loses of a frame's credit, which it counts in whole octets.
-const ROUNDED_OFF: u64 = 1;
+pub const UNCOUNTED: u64 = 24;
 /// The largest frame on the wire, tag and all.
-const LARGEST_FRAME: i64 = 1542;
+const LARGEST_FRAME: u64 = 1542;
 
 /// The least time a class may save credit for, in us, as the kernel's timer may release a frame late: what the largest frame takes at 100 Mb/s.
-const LEAST_CREDIT_US: i64 = 125;
+const LEAST_CREDIT_US: u64 = 125;
 
 /// What one SR class reserves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,13 +22,12 @@ pub struct Request {
     pub classes: [Class; 2],
 }
 
-/// A class's credit-based shaper, in the units `tc` takes: kbit/s and octets.
+/// A class's credit-based shaper: what it gains, in bits a second with all a
+/// frame takes on the wire, and the most it saves, in octets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Slopes {
-    pub idle: i64,
-    pub send: i64,
-    pub high: i64,
-    pub low: i64,
+pub struct Rate {
+    pub bits: u64,
+    pub credit: u64,
 }
 
 impl Class {
@@ -50,14 +47,6 @@ impl Class {
 
     pub fn reserves(self) -> bool {
         self.octets > 0
-    }
-
-    /// The rate the kernel holds the class to, in kbit/s, as it counts frames.
-    fn counted_kbit(self) -> i64 {
-        let counted = self
-            .octets
-            .saturating_sub(self.frames.saturating_mul(UNCOUNTED - ROUNDED_OFF));
-        i64::try_from(counted.saturating_mul(8).div_ceil(1000)).unwrap_or(i64::MAX)
     }
 }
 
@@ -90,23 +79,19 @@ impl Request {
     }
 
     /// Each class's shaper on a link of `speed` Mb/s (802.1Q Annex L).
-    pub fn slopes(self, speed: u64) -> [Slopes; 2] {
-        let port = i64::try_from(speed.saturating_mul(1000)).unwrap_or(i64::MAX);
-        let [a, b] = self.classes.map(Class::counted_kbit);
-        let slopes = |idle: i64, waits: i64| Slopes {
-            idle,
-            send: idle - port,
-            high: ceil(waits * idle, port).max(ceil(idle * LEAST_CREDIT_US, 8000)),
-            low: -ceil(LARGEST_FRAME * (port - idle), port),
+    pub fn rates(self, speed: u64) -> [Rate; 2] {
+        let port = speed.saturating_mul(1_000_000).max(1);
+        let [a, b] = self.classes.map(|class| class.octets.saturating_mul(8));
+        let rate = |bits: u64, waits: u64| Rate {
+            bits,
+            credit: (waits.saturating_mul(bits).div_ceil(port))
+                .max(bits.saturating_mul(LEAST_CREDIT_US).div_ceil(8_000_000)),
         };
         // Class B may wait for a frame below it, and for class A to use up its credit.
-        let waits_b = ceil(LARGEST_FRAME * port, (port - a).max(1)) + LARGEST_FRAME;
-        [slopes(a, LARGEST_FRAME), slopes(b, waits_b)]
+        let left = port.saturating_sub(a).max(1);
+        let waits_b = LARGEST_FRAME.saturating_mul(port).div_ceil(left) + LARGEST_FRAME;
+        [rate(a, LARGEST_FRAME), rate(b, waits_b)]
     }
-}
-
-fn ceil(value: i64, by: i64) -> i64 {
-    (value + by - 1) / by
 }
 
 #[cfg(test)]
@@ -186,15 +171,13 @@ mod tests {
     }
 
     #[test]
-    fn a_classs_rate_leaves_out_what_the_kernel_does_not_count() {
+    fn a_class_gains_what_it_reserves() {
         let request = Request {
             classes: [AUDIO, Class::default()],
         };
-        let [a, b] = request.slopes(1000);
-        assert_eq!(a.idle, (267 - 24 + 1) * 8 * 8);
-        assert_eq!(a.send, a.idle - 1_000_000);
-        assert_eq!((a.high, a.low), (244, -1518));
-        assert_eq!(b.idle, 0);
+        let [a, b] = request.rates(1000);
+        assert_eq!((a.bits, a.credit), (267 * 8 * 8000, 267));
+        assert_eq!(b.bits, 0);
     }
 
     #[test]
@@ -212,8 +195,8 @@ mod tests {
         let [_, b] = Request {
             classes: [half, quarter],
         }
-        .slopes(100);
-        assert_eq!(b.idle, 25_000);
-        assert!((1156..=1157).contains(&b.high), "{b:?}");
+        .rates(100);
+        assert_eq!(b.bits, 25_000_000);
+        assert!((1156..=1157).contains(&b.credit), "{b:?}");
     }
 }

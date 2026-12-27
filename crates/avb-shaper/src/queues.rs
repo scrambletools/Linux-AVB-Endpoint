@@ -1,16 +1,19 @@
 //! The interface's queue as the shaper lays it out, through `tc`: three
-//! bands in strict order, class A and class B each through a credit-based
-//! shaper, and everything else through fq_codel.
+//! bands in strict order, class A and class B each held to a rate, and
+//! everything else through fq_codel.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::request::{Request, Slopes};
+use crate::request::{Rate, Request, UNCOUNTED};
 
 /// The bands' handle, by which avb-link@ knows to keep them.
 pub const BANDS: &str = "a0b0:";
 const CLASS_BANDS: [&str; 2] = ["a0b0:1", "a0b0:2"];
+// htb counts credit in time. cbs counts whole octets and loses a part of one each time any frame passes, so other traffic starves the classes.
 const CLASS_SHAPERS: [&str; 2] = ["a0b1:", "a0b2:"];
+/// The one class in each shaper, which takes every frame it's given.
+const CLASS_RATES: [&str; 2] = ["a0b1:1", "a0b2:1"];
 const REST_BAND: &str = "a0b0:3";
 const REST_QUEUE: &str = "a0b3:";
 
@@ -104,7 +107,7 @@ impl Queues {
             return Ok(());
         }
         self.released = false;
-        let slopes = request.slopes(speed);
+        let rates = request.rates(speed);
         let before = self.set.take().map(|(before, _)| before);
         for (at, class) in request.classes.iter().enumerate() {
             let was = before.map(|before| before.classes[at]);
@@ -112,7 +115,7 @@ impl Queues {
                 was.priority != class.priority || was.reserves() != class.reserves()
             });
             if class.reserves() {
-                self.shape(at, slopes[at])?;
+                self.shape(at, rates[at])?;
             }
             if moved {
                 self.unfilter(at);
@@ -159,37 +162,31 @@ impl Queues {
         self.on(&["qdisc", "replace"], place.words(), &["fq_codel"])?;
         self.on(&["qdisc", "replace"], place.words(), &bands)?;
         for at in 0..CLASS_BANDS.len() {
-            self.shape(at, Request::default().slopes(1000)[at])?;
+            self.hold(at)?;
         }
         let rest = ["parent", REST_BAND, "handle", REST_QUEUE, "fq_codel"];
         self.on(&["qdisc", "replace"], &rest, &[])
     }
 
-    fn shape(&self, at: usize, slopes: Slopes) -> Result<(), String> {
-        let place = [
-            "parent",
-            CLASS_BANDS[at],
-            "handle",
-            CLASS_SHAPERS[at],
-            "cbs",
-        ];
-        let [idle, send, high, low] =
-            [slopes.idle, slopes.send, slopes.high, slopes.low].map(|slope| slope.to_string());
+    /// Puts a class's shaper in its band, with no rate yet.
+    fn hold(&self, at: usize) -> Result<(), String> {
+        let place = ["parent", CLASS_BANDS[at], "handle", CLASS_SHAPERS[at]];
+        self.on(&["qdisc", "replace"], &place, &["htb", "default", "1"])
+    }
+
+    /// Sets a class's rate; the frames it holds stay.
+    fn shape(&self, at: usize, rate: Rate) -> Result<(), String> {
+        let place = ["parent", CLASS_SHAPERS[at], "classid", CLASS_RATES[at]];
+        let bits = format!("{}bit", rate.bits);
+        let credit = rate.credit.to_string();
+        let uncounted = UNCOUNTED.to_string();
+        let words = ["htb", "rate", &bits, "ceil", &bits, "burst", &credit];
+        // The quantum shares a rate between classes, and only silences a warning here.
+        let more = ["cburst", &credit, "overhead", &uncounted, "quantum", "1542"];
         self.on(
-            &["qdisc", "replace"],
+            &["class", "replace"],
             &place,
-            &[
-                "idleslope",
-                &idle,
-                "sendslope",
-                &send,
-                "hicredit",
-                &high,
-                "locredit",
-                &low,
-                "offload",
-                "0",
-            ],
+            &[words.as_slice(), &more].concat(),
         )
     }
 
@@ -200,7 +197,7 @@ impl Queues {
         if self.on(&["qdisc", "del"], &place, &[]).is_err() {
             return Ok(());
         }
-        self.shape(at, Request::default().slopes(1000)[at])
+        self.hold(at)
     }
 
     /// Sends AVTP frames tagged with `priority` to the class's band. The tag
@@ -251,8 +248,8 @@ fn whole(shown: &str, place: Place) -> bool {
         shown.lines().any(|line| line.starts_with(&start))
     };
     shown.lines().any(|line| is_bands(line, place))
-        && has("cbs", CLASS_SHAPERS[0], CLASS_BANDS[0])
-        && has("cbs", CLASS_SHAPERS[1], CLASS_BANDS[1])
+        && has("htb", CLASS_SHAPERS[0], CLASS_BANDS[0])
+        && has("htb", CLASS_SHAPERS[1], CLASS_BANDS[1])
         && has("fq_codel", REST_QUEUE, REST_BAND)
 }
 
@@ -281,8 +278,8 @@ mod tests {
 qdisc mq 1: root 
 qdisc fq_codel 0: parent 1:2 limit 10240p flows 1024 
 qdisc prio a0b0: parent 1:1 bands 3 priomap 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
-qdisc cbs a0b1: parent a0b0:1 hicredit 2 locredit -1540 sendslope -9990000 idleslope 10000 offload 0 
-qdisc cbs a0b2: parent a0b0:2 hicredit 0 locredit -1542 sendslope -1000000 idleslope 0 offload 0 
+qdisc htb a0b1: parent a0b0:1 r2q 10 default 0x1 direct_packets_stat 0 direct_qlen 1000
+qdisc htb a0b2: parent a0b0:2 r2q 10 default 0x1 direct_packets_stat 0 direct_qlen 1000
 qdisc fq_codel a0b3: parent a0b0:3 limit 10240p flows 1024 
 ";
 
@@ -296,7 +293,7 @@ qdisc fq_codel a0b3: parent a0b0:3 limit 10240p flows 1024
 
     #[test]
     fn bands_missing_a_part_are_not_whole() {
-        for part in ["cbs a0b1:", "cbs a0b2:", "fq_codel a0b3:", "prio a0b0:"] {
+        for part in ["htb a0b1:", "htb a0b2:", "fq_codel a0b3:", "prio a0b0:"] {
             let shown = SHOWN.replace(part, "pfifo 0:");
             assert!(!whole(&shown, Place::FirstOfSeveral), "{part}");
         }
