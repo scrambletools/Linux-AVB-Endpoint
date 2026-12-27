@@ -39,8 +39,8 @@ use avb_stream::{
 use avb_pipewire::{CameraSpec, DeviceSpec, VirtualAudio, VirtualDevice};
 
 use crate::config::{
-    Config, Direction, EndpointConfig, LiteChoice, MOST_STREAMS, SrClass, StreamConfig,
-    binding_text, bound_stream_text,
+    Config, DescriptorName, Direction, EndpointConfig, LiteChoice, MOST_STREAMS, PoolStream,
+    SrClass, StreamConfig, binding_text, bound_stream_text,
 };
 use crate::connections::{Action, Connections, RELEASE, Seen};
 use crate::devices::{self, FoundStream, RemoteStream, Way};
@@ -1011,10 +1011,9 @@ fn model_id(
 }
 
 impl Endpoint {
-    /// Starts advertising, and binds its inputs again to what they were
-    /// bound to.
-    fn begin(&mut self, now: Instant) {
-        // The max transit times and mappings controllers set before.
+    /// Gives its streams back the max transit times and mappings
+    /// controllers set before.
+    fn restore_settings(&mut self) {
         for (at, place) in self.out_streams.iter().enumerate() {
             let stream = &self.streams[*place];
             // A video output's pictures take class B's longer way, and
@@ -1031,6 +1030,29 @@ impl Endpoint {
                 self.entity.restore_input_mappings(at as u16, &mappings);
             }
         }
+    }
+
+    /// Goes on as `earlier`, the same entity whose streams changed: its
+    /// `outputs` and `inputs` that run as before keep what they have, and
+    /// controllers hear what changed, once it holds the settings they gave
+    /// it (AVB Core §5.3).
+    fn go_on_as(&mut self, now: Instant, earlier: &Entity, outputs: &[u16], inputs: &[u16]) {
+        self.entity.take_over(now, earlier);
+        self.entity.carry_streams(earlier, outputs, inputs);
+        // Carried talkers keep their stream IDs.
+        for &at in outputs {
+            if let Some((stream_id, _)) = earlier.output_stream(at) {
+                self.entity.set_output_stream_id(at, stream_id);
+            }
+        }
+        self.restore_settings();
+        self.entity.notify_changes(earlier);
+    }
+
+    /// Starts advertising, and binds its inputs again to what they were
+    /// bound to.
+    fn begin(&mut self, now: Instant) {
+        self.restore_settings();
         self.entity.start(now);
         // Inputs bind again to what they were bound to, but those carried
         // over bound as they were.
@@ -1144,6 +1166,13 @@ impl Endpoint {
                     .map(|number| StreamConfig::pool(Direction::In, number)),
             );
             streams.extend((1..=usize::from(pools.cameras)).map(StreamConfig::camera_pool));
+            // The names controllers gave them, which no stream in the file
+            // holds.
+            for place in configured..streams.len() {
+                streams[place].label = PoolStream::at(&streams, place)
+                    .and_then(|pool| DescriptorName::of_pool(&config.names, pool))
+                    .map(str::to_owned);
+            }
         }
         // Each direction's streams in the file's order, video after the
         // rest, the pools included, and the Mic output last: a video input
@@ -1169,7 +1198,6 @@ impl Endpoint {
             let name = stream
                 .label
                 .clone()
-                .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| configured_name(&streams, place));
             if stream.clock {
                 return StreamModel {
@@ -1788,7 +1816,7 @@ impl Endpoint {
         }
     }
 
-    /// Its camera output's VIDEO_CLUSTERs again, from the camera as it is and the format and H.264 size chosen now.
+    /// Its camera output's VIDEO_CLUSTERs again, from the camera as it is and the format and H.264 size chosen now: what each sends, never the sizes and rates listed, which its model ID counts (AVB Core §5.1).
     fn refresh_camera_clusters(&mut self, at: u16) {
         let config = self.out_config(at);
         let Some(device) = config.capture_device().map(PathBuf::from) else {
@@ -1808,7 +1836,9 @@ impl Endpoint {
             lag,
             coding,
         );
-        self.entity.set_video_clusters(false, at, clusters);
+        let mut stated = self.entity.video_clusters(false, at).to_vec();
+        crate::capture::restate(&mut stated, &clusters);
+        self.entity.set_video_clusters(false, at, stated);
         self.outputs[usize::from(at)].stated_coding = Some(coding);
     }
 
@@ -2748,6 +2778,15 @@ impl Runtime {
                     log(format!("{file} changed, applied"));
                     self.update_captures();
                     self.update_discovery();
+                } else if let Some(ids) = self.locked_entities() {
+                    // Starting again would let go of the locks (AVB Core
+                    // §5.2).
+                    if self.locked_config.is_none() {
+                        log(format!(
+                            "{file} changed; starting again waits for a controller's lock"
+                        ));
+                    }
+                    self.locked_config = Some((config, ids));
                 } else {
                     log(format!("{file} changed, starting again"));
                     self.shut_down();
@@ -3057,6 +3096,17 @@ impl Runtime {
         }
         self.publish_rings();
         true
+    }
+
+    /// The entities a controller holds locked, where any is.
+    fn locked_entities(&self) -> Option<Vec<EntityId>> {
+        let ids: Vec<EntityId> = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.entity.locked_by().is_some())
+            .map(|endpoint| endpoint.entity.entity_id())
+            .collect();
+        (!ids.is_empty()).then_some(ids)
     }
 
     /// The changed file the entities a controller locked were held back from, once none of them is locked.
@@ -4369,16 +4419,7 @@ impl Runtime {
         made.clock_locked = earlier.clock_locked;
         made.clock_locks = earlier.clock_locks;
         made.clock_unlocks = earlier.clock_unlocks;
-        made.entity.take_over(now, &earlier.entity);
-        made.entity
-            .carry_streams(&earlier.entity, &outputs, &inputs);
-        // Carried talkers keep their stream IDs in the made entity.
-        for &at in &outputs {
-            if let Some((stream_id, _)) = earlier.entity.output_stream(at) {
-                made.entity.set_output_stream_id(at, stream_id);
-            }
-        }
-        made.entity.notify_changes(&earlier.entity);
+        made.go_on_as(now, &earlier.entity, &outputs, &inputs);
         if outputs.len() + inputs.len() > 0 {
             log(format!(
                 "{}: {} streams go on as they were",
@@ -4422,7 +4463,12 @@ impl Runtime {
                         }
                     }
                 }
-                (config != self.config).then_some(config)
+                if config == self.config {
+                    // A change that waited for a lock was taken back.
+                    self.locked_config = None;
+                    return None;
+                }
+                Some(config)
             }
             Err(error) => {
                 log(format!("{}: {error}", self.file_name()));
@@ -4438,11 +4484,11 @@ impl Runtime {
         let model = endpoint.entity.model();
         let name = model.entity_name.clone();
         let group = Some(model.group_name.clone()).filter(|group| !group.is_empty());
-        let names: Vec<crate::config::DescriptorName> = endpoint
+        let mut names: Vec<DescriptorName> = endpoint
             .entity
             .descriptor_names()
             .filter_map(|(descriptor_type, at, name)| {
-                crate::config::DescriptorName::new(descriptor_type, at, name)
+                DescriptorName::new(descriptor_type, at, name)
             })
             .collect();
         // Each stream's name, format and binding, in the configured
@@ -4495,7 +4541,15 @@ impl Runtime {
                     bound_stream_text(binding.talker, binding.talker_unique_id, stream)
                 });
         }
-        // The pool's streams are the daemon's, not the file's.
+        // The pool's streams are the daemon's, not the file's, which keeps
+        // only their names.
+        names.extend((endpoint.configured..streams.len()).filter_map(|place| {
+            let pool = PoolStream::at(&streams, place)?;
+            Some(DescriptorName::for_pool(
+                pool,
+                streams[place].label.as_deref()?,
+            ))
+        }));
         streams.truncate(endpoint.configured);
         let instance = endpoint.config.instance_at(endpoint.place);
         let place = endpoint.place;
@@ -11014,6 +11068,122 @@ mod tests {
             configured_name(&device.streams, device.out_streams[0]),
             "Playback"
         );
+    }
+
+    /// The names controllers gave the pool's streams, which the file doesn't list, come back too, on the same pool stream where the entity's own streams grew; an empty name stays empty (AVB Core §5.1).
+    #[test]
+    fn names_controllers_gave_pool_streams_come_back() {
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let pools = Pools {
+            talkers: 2,
+            listeners: 2,
+            cameras: 1,
+        };
+        let make = |config: &EndpointConfig| {
+            let config = config.clone();
+            Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), pools)
+        };
+        let named = |device: &Endpoint| -> (Vec<String>, Vec<String>) {
+            let names = |streams: &[StreamModel]| {
+                let names = streams.iter().map(|stream| stream.name.clone());
+                names.collect()
+            };
+            let model = device.entity.model();
+            (names(&model.outputs), names(&model.inputs))
+        };
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        let device = make(&config);
+        let place = |name: &str| {
+            let place = device.streams.iter().position(|stream| stream.name == name);
+            PoolStream::at(&device.streams, place.unwrap()).unwrap()
+        };
+        config.names = vec![
+            DescriptorName::for_pool(place("Destination 2"), "Lobby"),
+            DescriptorName::for_pool(place("Source 1"), ""),
+            DescriptorName::for_pool(place("Camera 1"), "Door"),
+        ];
+        assert_eq!(PoolStream::at(&device.streams, 0), None, "the file's own");
+        config.streams[0].label = Some(String::new());
+        let text = toml::to_string(&config).expect("writes");
+        let mut config: EndpointConfig = toml::from_str(&text).expect("reads");
+        assert_eq!(
+            named(&make(&config)),
+            (
+                ["", "Destination 1", "Lobby"].map(String::from).to_vec(),
+                ["Listen", "", "Source 2", "Door"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        config.streams.push(StreamConfig {
+            name: "Extra".into(),
+            ..StreamConfig::new(Direction::Out)
+        });
+        assert_eq!(
+            named(&make(&config)).0,
+            ["", "Extra", "Destination 1", "Lobby"]
+        );
+        // Their other state stays the model's: a name moves no model ID.
+        config.names.clear();
+        let unnamed = make(&config).entity.model().entity_model_id;
+        config.names = vec![DescriptorName::for_pool(place("Source 1"), "Hall")];
+        assert_eq!(make(&config).entity.model().entity_model_id, unnamed);
+    }
+
+    /// An entity going on with other streams tells controllers of no max transit time but the one its output has, a controller's from before included (AVB Core §5.3).
+    #[test]
+    fn a_rebuilt_entity_tells_the_transit_time_it_keeps() {
+        use atdecc::aecp::AemCommandType;
+        let mac = MacAddress([0xf0, 0xa7, 0x31, 0xf4, 0x0f, 0x14]);
+        let make = |config: &EndpointConfig| {
+            let config = config.clone();
+            Endpoint::new(config, 0x70, mac, "enp2s0", ClockIdentity(1), (0, 0))
+        };
+        let mut config = EndpointConfig::default_entity("Desktop", crate::config::DEFAULT_INSTANCE);
+        config.streams[0].transit = Some(1_000_000);
+        let now = Instant::from_nanos(0);
+        let mut before = make(&config);
+        before.begin(now);
+        // A controller registers for notifications.
+        let addressing = atdecc::aem::Addressing {
+            target: before.entity.entity_id(),
+            controller: EntityId(0x1234),
+            sequence_id: 1,
+        };
+        let mut frame = [0u8; 128];
+        let register = AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION;
+        let length = atdecc::aem::encode_command(addressing, register, &[], &mut frame)
+            .expect("the command encodes");
+        let controller = MacAddress([2, 0, 0, 0, 0, 1]);
+        before
+            .entity
+            .handle_frame(now, controller, &frame[..length]);
+        while before.entity.poll_transmit().is_some() {}
+
+        config.streams.push(StreamConfig {
+            name: "Extra".into(),
+            ..StreamConfig::new(Direction::Out)
+        });
+        config.streams[0].transit = Some(1_500_000);
+        let mut made = make(&config);
+        made.go_on_as(now, &before.entity, &[0], &[0]);
+        let mut told = Vec::new();
+        while let Some((_, bytes)) = made.entity.poll_transmit() {
+            if let Ok(pdu) = atdecc::aecp::AemPdu::decode(&bytes)
+                && pdu.command_type == AemCommandType::SET_MAX_TRANSIT_TIME
+            {
+                told.push(u64::from_be_bytes(pdu.payload[4..12].try_into().unwrap()));
+            }
+        }
+        assert_eq!(told, [1_500_000]);
+        assert_eq!(made.entity.max_transit_time(0), Some(1_500_000));
+        // The same again is no change.
+        let mut again = make(&config);
+        again.go_on_as(now, &made.entity, &[0], &[0]);
+        while let Some((_, bytes)) = again.entity.poll_transmit() {
+            let pdu = atdecc::aecp::AemPdu::decode(&bytes);
+            assert!(pdu.is_ok_and(|pdu| pdu.command_type != AemCommandType::SET_MAX_TRANSIT_TIME));
+        }
     }
 
     /// Beside video, the Call and Mic streams share unit 0 with it and every other audio stream sits on AUDIO_UNIT 1; with no video, all audio stays on unit 0 (BV-62).

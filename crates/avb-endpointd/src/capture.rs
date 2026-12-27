@@ -153,7 +153,31 @@ pub fn offset(lag: Duration, rate: u32, coding: Duration) -> Duration {
     lag.max(Duration::from_secs(1) / rate.clamp(1, MOST_RATE) + coding)
 }
 
-/// The VIDEO_CLUSTERs of an output sending `camera` in `current`, H.264 at `h264_size`: MJPEG's sizes offered and H.264's, each at the rate its mode makes, its [`offset`] after the transit time; and raw video's, which goes to the MAC [`raw::SEND_DELAY`] and `lag` after its capture.
+/// Each of `rates` once, highest first.
+fn listed(rates: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut rates: Vec<u32> = rates.collect();
+    rates.sort_unstable_by(|left, right| right.cmp(left));
+    rates.dedup();
+    rates
+}
+
+/// Has the clusters `stated` say what `now` sends, size, rate and path latency, with the sizes and rates they list as they were: those are the entity model's, which stays the same under its ID (AVB Core §5.1), whatever is chosen or the camera unplugged.
+pub fn restate(stated: &mut [VideoCluster], now: &[VideoCluster]) {
+    for cluster in stated {
+        let Some(now) = now.iter().find(|now| now.format == cluster.format) else {
+            continue;
+        };
+        cluster.path_latency = now.path_latency;
+        if cluster.sizes.contains(&now.current_size) {
+            cluster.current_size = now.current_size;
+        }
+        if cluster.rates.contains(&now.current_rate) {
+            cluster.current_rate = now.current_rate;
+        }
+    }
+}
+
+/// The VIDEO_CLUSTERs of an output sending `camera` in `current`, H.264 at `h264_size`: MJPEG's sizes offered and H.264's, with every rate their modes make, each at the rate its own mode makes, its [`offset`] after the transit time; and raw video's, which goes to the MAC [`raw::SEND_DELAY`] and `lag` after its capture.
 pub fn clusters(
     camera: &Camera,
     offered: &[StreamFormat],
@@ -179,17 +203,17 @@ pub fn clusters(
         } else {
             first
         };
-        let sizes = mjpeg
+        let sizes: Vec<(u16, u16)> = mjpeg
             .iter()
             .filter_map(|format| crate::video::mjpeg_size(*format).map(pixels))
             .collect();
+        let rates = listed(mjpeg.iter().map(|&format| rate_of(format, None)));
         let rate = rate_of(sent, None);
-        clusters.push(VideoCluster::new(
-            VideoClusterFormat::MJPEG,
-            sizes,
-            vec![rate],
-            latency(rate),
-        ));
+        let size = sizes[0];
+        clusters.push(
+            VideoCluster::new(VideoClusterFormat::MJPEG, sizes, rates, latency(rate))
+                .at(size, rate),
+        );
     }
     if offered.contains(&cvf::h264_format()) && !camera.h264.is_empty() {
         let sizes: Vec<(u32, u32)> = camera
@@ -200,12 +224,17 @@ pub fn clusters(
         let size = h264_size
             .filter(|size| sizes.contains(size))
             .unwrap_or(sizes[0]);
+        let rates = listed(
+            sizes
+                .iter()
+                .map(|&size| rate_of(cvf::h264_format(), Some(size))),
+        );
         let rate = rate_of(cvf::h264_format(), Some(size));
         clusters.push(
             VideoCluster::new(
                 VideoClusterFormat::H264,
                 sizes.into_iter().map(pixels).collect(),
-                vec![rate],
+                rates,
                 latency(rate),
             )
             .at(pixels(size), rate),
@@ -1373,6 +1402,41 @@ mod tests {
         let mjpeg = cvf::mjpeg_format(1, 1280, 720);
         let clusters = clusters_of(&slow, mjpeg);
         assert_eq!((clusters.len(), clusters[0].current_rate), (1, 10));
+    }
+
+    /// A camera whose sizes run at different rates lists them all, and whichever size or format is chosen, or the camera unplugged, its model stays as its ID has it (AVB Core §5.1).
+    #[test]
+    fn what_is_chosen_changes_no_cluster_list() {
+        let camera = ready(vec![
+            mode(v4l2::H264, 1920, 1080, 25),
+            mode(v4l2::H264, 1280, 720, 30),
+            mode(v4l2::MJPEG, 1920, 1080, 25),
+            mode(v4l2::MJPEG, 1280, 720, 30),
+        ]);
+        let offered = offers(&camera);
+        let of = |camera: &Camera, current, size| {
+            let lag = Duration::ZERO;
+            clusters(camera, &offered, current, size, lag, CODING_GUESS)
+        };
+        let lists = |clusters: &[VideoCluster]| {
+            let lists = clusters
+                .iter()
+                .map(|cluster| (cluster.format, cluster.sizes.clone(), cluster.rates.clone()));
+            lists.collect::<Vec<_>>()
+        };
+        let mut stated = of(&camera, offered[0], None);
+        let model = lists(&stated);
+        assert_eq!(
+            (&stated[0].rates, &stated[1].rates),
+            (&vec![30, 25], &vec![30, 25])
+        );
+        assert_eq!((stated[0].current_rate, stated[1].current_rate), (30, 25));
+        restate(&mut stated, &of(&camera, offered[1], Some((1280, 720))));
+        assert_eq!((stated[0].current_rate, stated[1].current_rate), (25, 30));
+        assert_eq!(stated[1].current_size, (1280, 720));
+        assert_eq!(lists(&stated), model);
+        restate(&mut stated, &of(&Camera::default(), offered[0], None));
+        assert_eq!(lists(&stated), model);
     }
 
     fn clusters_of(camera: &Camera, format: StreamFormat) -> Vec<VideoCluster> {

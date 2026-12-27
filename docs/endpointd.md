@@ -264,10 +264,18 @@ Rules for changing it:
   clock source, mappings and binding, into the file's stream of the
   same direction and name. It leaves the rest of each stream as the
   file has it, so an app's change the daemon hasn't read yet isn't lost.
+  The names controllers give are kept too: a stream's as its `label`,
+  the entity's `group`, and every other descriptor's in its `names`.
+  The default entity's pool streams, which the file doesn't list, have
+  theirs there as `POOL_TALKER`, `POOL_LISTENER` and `POOL_CAMERA`, by
+  their place in the pool, so they stay put as streams are added.
 - **Change detection:** the daemon watches the folder with inotify,
   which catches writes within one timestamp tick that the mtime check
   misses. It keeps the two-second check as a fallback.
 - It applies entity changes in place, as now.
+- While a controller holds an entity's lock, a change to that entity
+  waits until it lets go, and so does any change the daemon must start
+  again for, as starting again would drop the lock.
 
 ### Status and meters
 

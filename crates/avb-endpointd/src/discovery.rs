@@ -18,7 +18,7 @@ use avb_net::MacAddress;
 
 use atdecc::stream_format::StreamFormat;
 
-use crate::devices::{FoundStream, RemoteStream};
+use crate::devices::{self, FoundStream, RemoteStream};
 use crate::ring::{NetEntity, NetStream, Remote, StreamKind};
 
 /// A video talker output on another device that sends MJPEG, as the
@@ -255,7 +255,9 @@ impl Discovery {
                     .count()
                     > 1;
                 for descriptor in model.streams(input) {
-                    if descriptor.is_media_clock() || (daemon && is_pool(descriptor.object_name)) {
+                    if descriptor.is_media_clock()
+                        || (daemon && is_pool(descriptor.object_name, descriptor.formats()))
+                    {
                         continue;
                     }
                     let index = descriptor.index;
@@ -490,8 +492,14 @@ fn is_busy(bound_to: Option<(EntityId, u16)>, pool: &[(EntityId, u16)]) -> bool 
 }
 
 /// Whether a stream of another computer's daemon is one of its default
-/// entity's pool streams, by the names the daemon gives them.
-fn is_pool(name: &str) -> bool {
+/// entity's pool streams, by the names the daemon gives them, or where a
+/// controller gave one another, by its formats: only a pool stream's are
+/// all up-to formats.
+fn is_pool(name: &str, formats: impl Iterator<Item = StreamFormat>) -> bool {
+    let mut formats = formats.peekable();
+    if formats.peek().is_some() && formats.all(|format| devices::exact(format) != format) {
+        return true;
+    }
     ["Destination ", "Source ", "Camera "].iter().any(|prefix| {
         name.strip_prefix(prefix)
             .is_some_and(|number| number.parse::<u16>().is_ok())
@@ -548,10 +556,23 @@ mod tests {
         assert_eq!(stream_name("Synthia", "", (true, 0), false), "Synthia");
     }
 
+    fn none() -> impl Iterator<Item = StreamFormat> {
+        std::iter::empty()
+    }
+
     #[test]
     fn another_daemons_pool_streams_are_told_apart() {
-        assert!(is_pool("Destination 1") && is_pool("Source 4"));
-        assert!(!is_pool("Playback") && !is_pool("Source") && !is_pool("Source A"));
+        // One a controller renamed, by its up-to formats.
+        let formats = avb_stream::formats::offered(8, false);
+        let pool = formats.iter().copied().map(devices::up_to);
+        assert!(is_pool("Lobby", pool));
+        assert!(!is_pool("Lobby", formats.into_iter()));
+        assert!(is_pool("Destination 1", none()) && is_pool("Source 4", none()));
+        assert!(
+            !is_pool("Playback", none())
+                && !is_pool("Source", none())
+                && !is_pool("Source A", none())
+        );
     }
 
     #[test]

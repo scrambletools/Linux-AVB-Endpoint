@@ -928,7 +928,37 @@ impl From<EndpointEntry> for EndpointConfig {
     }
 }
 
-/// A name a controller gave one of an entity's descriptors other than the entity and its streams, kept as `names = [{ descriptor = "CLOCK_DOMAIN", index = 0, name = "House clock" }]`.
+/// One of the default entity's pool streams, which the file doesn't list: which pool, and its place there counted from 0. Its STREAM_OUTPUT or STREAM_INPUT index moves as streams are added before it; this doesn't.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolStream {
+    pool: &'static str,
+    index: u16,
+}
+
+#[cfg(feature = "daemon")]
+impl PoolStream {
+    /// The pool stream at `place` of an entity's `streams`, where it is one.
+    pub(crate) fn at(streams: &[StreamConfig], place: usize) -> Option<Self> {
+        let pool = |stream: &StreamConfig| match stream.direction {
+            Direction::Out if stream.is_pool() => Some("POOL_TALKER"),
+            Direction::In if stream.is_pool() => Some("POOL_LISTENER"),
+            Direction::In if stream.is_camera_pool() => Some("POOL_CAMERA"),
+            _ => None,
+        };
+        let own = pool(streams.get(place)?)?;
+        let index = streams[..place]
+            .iter()
+            .filter(|stream| pool(stream) == Some(own))
+            .count();
+        Some(PoolStream {
+            pool: own,
+            index: u16::try_from(index).ok()?,
+        })
+    }
+}
+
+/// A name a controller gave one of an entity's descriptors other than the entity and its streams, kept as `names = [{ descriptor = "CLOCK_DOMAIN", index = 0, name = "House clock" }]`. The default entity's pool streams have theirs here too, as `POOL_TALKER`, `POOL_LISTENER` and `POOL_CAMERA`, by their place in the pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DescriptorName {
     pub descriptor: String,
@@ -963,7 +993,26 @@ impl DescriptorName {
         })
     }
 
-    /// Its descriptor's type, where `names` knows it.
+    /// The name `name` of the pool stream `pool`.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn for_pool(pool: PoolStream, name: &str) -> Self {
+        DescriptorName {
+            descriptor: pool.pool.into(),
+            index: pool.index,
+            name: name.into(),
+        }
+    }
+
+    /// The name kept in `names` for the pool stream `pool`.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn of_pool(names: &[DescriptorName], pool: PoolStream) -> Option<&str> {
+        names
+            .iter()
+            .find(|kept| kept.descriptor == pool.pool && kept.index == pool.index)
+            .map(|kept| kept.name.as_str())
+    }
+
+    /// Its descriptor's type, where `names` knows it: a pool stream's has none.
     pub fn descriptor_type(&self) -> Option<DescriptorType> {
         NAMED_DESCRIPTORS
             .iter()
