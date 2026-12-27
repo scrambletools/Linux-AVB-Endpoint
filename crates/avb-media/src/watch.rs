@@ -215,6 +215,22 @@ impl Watched {
     }
 }
 
+/// A stream's reservation as the entity taking it reports it: the talker's
+/// declaration, as the port registers it, and whether plaa listens.
+#[cfg(target_os = "macos")]
+fn reported(
+    declared: Option<&TalkerDeclaration>,
+    listening: bool,
+) -> atdecc::entity::InputReservation {
+    let failure = declared.and_then(|declared| declared.failure);
+    atdecc::entity::InputReservation {
+        talker_registered: declared.is_some() && failure.is_none(),
+        failure: failure.map(|failure| (failure.code, failure.bridge_id)),
+        accumulated_latency: declared.map_or(0, |declared| declared.accumulated_latency),
+        registering: listening,
+    }
+}
+
 /// plaa's own talkers on a Mac: the declarations wanted and those the
 /// reservation holds, the listeners the port registered for each, and the
 /// SR classes' domains the bridge declares.
@@ -256,6 +272,9 @@ pub(crate) struct Watcher {
     talking: Talking,
     #[cfg(target_os = "macos")]
     hearing: Option<Hearing>,
+    /// The stream a controller holds at plaa's own entity's video input.
+    #[cfg(target_os = "macos")]
+    held: Option<u64>,
 }
 
 impl Watcher {
@@ -275,6 +294,8 @@ impl Watcher {
             talking: Talking::default(),
             #[cfg(target_os = "macos")]
             hearing: None,
+            #[cfg(target_os = "macos")]
+            held: None,
         }
     }
 
@@ -514,18 +535,37 @@ impl Watcher {
     /// The reservation of the stream plaa's own entity hears, as its entity reports it.
     #[cfg(target_os = "macos")]
     pub(crate) fn hearing(&self) -> atdecc::entity::InputReservation {
-        let Some(hearing) = self.hearing else {
-            return atdecc::entity::InputReservation::default();
-        };
-        let declared = hearing.declared;
-        atdecc::entity::InputReservation {
-            talker_registered: declared.is_some_and(|declared| declared.failure.is_none()),
-            failure: declared
-                .and_then(|declared| declared.failure)
-                .map(|failure| (failure.code, failure.bridge_id)),
-            accumulated_latency: declared.map_or(0, |declared| declared.accumulated_latency),
-            registering: hearing.listening,
-        }
+        self.hearing.map_or_else(Default::default, |hearing| {
+            reported(hearing.declared.as_ref(), hearing.listening)
+        })
+    }
+
+    /// Takes no frames of the stream `stream_id`, as a controller holds
+    /// the video input bound to it, or of none: it stays reserved.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hold(&mut self, stream_id: Option<u64>) {
+        self.held = stream_id;
+    }
+
+    /// The reservation of the stream `stream_id` where it is watched, and
+    /// its counters while its frames are taken, as plaa's own entity
+    /// reports them for its video input.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn watching(
+        &self,
+        stream_id: u64,
+    ) -> Option<(atdecc::entity::InputReservation, Option<[u32; 32]>)> {
+        let watched = self
+            .watched
+            .values()
+            .find(|watched| watched.stream.is_some_and(|(id, _)| id == stream_id))?;
+        let counters = watched.receiving.is_some().then(|| {
+            let [frames, lost, ..] = watched.counts.read();
+            let [raw_frames, raw_lost, ..] = watched.raw_counts.read();
+            crate::own::video_input_counters(frames + raw_frames, lost + raw_lost)
+        });
+        let reservation = reported(watched.declared.as_ref(), watched.listening);
+        Some((reservation, counters))
     }
 
     /// Class B's domain as the bridge declares it, else its default.
@@ -768,6 +808,11 @@ impl Watcher {
             else {
                 continue;
             };
+            #[cfg(target_os = "macos")]
+            if self.held == Some(stream_id) {
+                watched.receiving = None;
+                continue;
+            }
             let format = watched.format;
             if watched.receiving.as_ref().is_some_and(|receiving| {
                 receiving.destination() == destination && receiving.format() == format

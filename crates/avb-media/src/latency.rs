@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn a_talkers_clusters_say_its_path_latencies_as_they_change() {
         let (mut controller, mut latencies) = (controller(), Latencies::default());
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &crate::names::Names::default());
         let start = Instant::from_nanos(0);
         own.start(start);
         controller.discover(None);

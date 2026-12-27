@@ -147,6 +147,9 @@ pub(crate) enum Input {
     /// What this computer's own entity on a Mac says: a ring among them.
     #[cfg(target_os = "macos")]
     Own(crate::own::OwnEvent),
+    /// What the app sends on this computer's video output, counted.
+    #[cfg(target_os = "macos")]
+    VideoSending(Arc<crate::video::send::SendCounts>),
     /// An MSRP or MVRP frame for plaa's own participants, or what the
     /// program sharing the port's participant said, as avb-stream's
     /// reservation reads them for the streams plaa watches.
@@ -292,6 +295,10 @@ pub(crate) fn start(
         #[cfg(target_os = "macos")]
         own_call_input: None,
         #[cfg(target_os = "macos")]
+        own_video_input: None,
+        #[cfg(target_os = "macos")]
+        video_sent: std::sync::Weak::new(),
+        #[cfg(target_os = "macos")]
         call_sound: crate::call_sound::CallSound::new(&config.interface, mac),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         watcher: Watcher::new(&config.interface, mac, sender.clone()),
@@ -432,6 +439,13 @@ struct Runtime {
     /// The stream its Call input takes, as it last said, once bound.
     #[cfg(target_os = "macos")]
     own_call_input: Option<crate::own::OwnInput>,
+    /// The stream its video input is bound to, whose pictures plaa takes
+    /// as it watches them.
+    #[cfg(target_os = "macos")]
+    own_video_input: Option<crate::own::OwnInput>,
+    /// What the app sends on its video output, while it does.
+    #[cfg(target_os = "macos")]
+    video_sent: std::sync::Weak<crate::video::send::SendCounts>,
     /// A call's sound through those Call streams.
     #[cfg(target_os = "macos")]
     call_sound: crate::call_sound::CallSound,
@@ -665,7 +679,19 @@ impl Runtime {
                 self.own_call_input = input;
             }
             #[cfg(target_os = "macos")]
-            Input::Own(_) => {}
+            Input::Own(crate::own::OwnEvent::Input(crate::own::OwnStream::Video, input)) => {
+                self.own_video_input = input;
+                // Held by a controller, its pictures stop, whoever watches.
+                self.watcher.hold(
+                    input
+                        .filter(|input| !input.streaming)
+                        .map(|input| input.stream_id),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            Input::Own(crate::own::OwnEvent::Probed) => {}
+            #[cfg(target_os = "macos")]
+            Input::VideoSending(counts) => self.video_sent = Arc::downgrade(&counts),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Input::Reservation(input) => {
                 let since = self.since();
@@ -931,7 +957,8 @@ impl Runtime {
         {
             let talkers = self.own_talkers();
             self.watcher.talk(talkers);
-            let taking = self.call_taking().map(|taking| taking.stream_id);
+            // Held by a controller, it stays reserved.
+            let taking = self.call_input().map(|input| input.stream_id);
             self.watcher.hear(since, taking);
             if let Some(own) = &self.own {
                 let offset = self.video_offset.unwrap_or_default();
@@ -1501,7 +1528,7 @@ impl Runtime {
             .collect()
     }
 
-    /// What plaa's own entity on a Mac reports of its streams: its outputs' reservations as declared, its Call input's as heard, and the Call streams' counters.
+    /// What plaa's own entity on a Mac reports of its streams: its outputs' reservations as declared, its inputs' as heard, and the counters of those running.
     #[cfg(target_os = "macos")]
     fn own_reported(&self) -> crate::own::Reported {
         use crate::own::OwnStream;
@@ -1525,6 +1552,17 @@ impl Runtime {
             reported.output_counters[call],
             reported.input_counters[call],
         ) = self.call_sound.counters();
+        let video = usize::from(OwnStream::Video.index());
+        reported.output_counters[video] = self
+            .video_sent
+            .upgrade()
+            .map(|counts| crate::own::video_output_counters(counts.read()[1]));
+        if let Some(input) = self.own_video_input
+            && let Some((reservation, counters)) = self.watcher.watching(input.stream_id)
+        {
+            reported.inputs[video] = reservation;
+            reported.input_counters[video] = counters;
+        }
         reported
     }
 
@@ -1547,11 +1585,17 @@ impl Runtime {
         })
     }
 
-    /// The stream the Call input takes during a call, once bound and its
-    /// talker found.
+    /// The Call input during a call, once bound and its talker found.
+    #[cfg(target_os = "macos")]
+    fn call_input(&self) -> Option<crate::own::OwnInput> {
+        self.own_call_input.filter(|_| self.in_call())
+    }
+
+    /// The stream the Call input plays: its own, but while a controller
+    /// holds it (AVB Core §5.4).
     #[cfg(target_os = "macos")]
     fn call_taking(&self) -> Option<crate::call_sound::Taking> {
-        let input = self.own_call_input.filter(|_| self.in_call())?;
+        let input = self.call_input().filter(|input| input.streaming)?;
         Some(crate::call_sound::Taking {
             stream_id: input.stream_id,
             destination: input.destination,

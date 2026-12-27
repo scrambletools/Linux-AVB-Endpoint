@@ -17,6 +17,8 @@
 //! One thread runs the controller on the interface: frames from a raw
 //! socket, and the controller's state machine from atdecc.
 
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod as_path;
 #[cfg(target_os = "macos")]
 mod call_sound;
 #[cfg(target_os = "linux")]
@@ -31,6 +33,8 @@ mod latency;
 mod mic_check;
 mod models;
 // The entity is a Mac's; its tests run on Linux too, which has avb-mrp.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod names;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod own;
 mod runtime;
@@ -341,13 +345,17 @@ impl Network {
     /// for it. Fails where raw Ethernet is out of reach.
     pub fn send_video(&self) -> io::Result<video::send::Sending> {
         let snapshot = self.snapshot.clone();
-        video::send::Sending::start(&self.interface, move || {
+        let sending = video::send::Sending::start(&self.interface, move || {
             snapshot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .video_output
                 .clone()
-        })
+        })?;
+        // A Mac's entity reports what its video output sends.
+        #[cfg(target_os = "macos")]
+        let _ = self.inputs.send(Input::VideoSending(sending.counts()));
+        Ok(sending)
     }
 
     /// Sends this computer's video output's pictures `offset` after their capture, as [`extension::Context::set_video_offset`] does.

@@ -22,6 +22,12 @@ avb-stream.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 avb-mrp = { workspace = true, features = ["std"] }
 
+# The names controllers gave a Mac's entity, kept in a file; its tests run
+# on Linux too.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.serde]
+version = "1"
+features = ["derive"]
+
 # On Linux, avb-endpointd's files, which list plaa's entity for the daemon
 # and say how it stands, and the daemon's audio devices, found through the
 # sound server by their node names.
@@ -34,8 +40,10 @@ cpal = { version = "0.18", features = ["pulseaudio"] }
 # features, so a workspace build makes it once.
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "device", "format", "filter", "software-resampling", "software-scaling"] }
 
-# The Mac's own AVB entity's Core Audio device, found by its UID.
+# The Mac's own AVB entity's Core Audio device, found by its UID, and
+# avb-endpointd's way of writing a file whole.
 [target.'cfg(target_os = "macos")'.dependencies]
+avb-endpointd.workspace = true
 objc2 = "0.6"
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }

@@ -17,6 +17,8 @@
 
 use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex, mpsc::Sender};
@@ -25,6 +27,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use atdecc::DescriptorType;
+use atdecc::acmp::AcmpFlags;
 use atdecc::avtp::subtype;
 use atdecc::call::RingFlags;
 use atdecc::entity::{
@@ -43,6 +46,9 @@ use avb_stream::media::Media;
 use avb_stream::rvf;
 use avb_stream::talker::TalkerStats;
 
+#[cfg(target_os = "macos")]
+use crate::as_path::{self, AsPath};
+use crate::names::{Name, Names};
 #[cfg(target_os = "macos")]
 use crate::runtime::Input;
 #[cfg(target_os = "macos")]
@@ -272,6 +278,14 @@ impl OwnStream {
         }
     }
 
+    /// Its name where no controller gave it one.
+    fn name(self) -> &'static str {
+        match self {
+            OwnStream::Video => VIDEO,
+            OwnStream::Call => CALL,
+        }
+    }
+
     fn of(index: u16) -> Option<OwnStream> {
         OwnStream::ALL
             .into_iter()
@@ -279,13 +293,15 @@ impl OwnStream {
     }
 }
 
-/// An input's talker, as its probe found it, and the format the input
-/// was bound in.
+/// An input's talker, as its probe found it, the format the input was
+/// bound in, and whether it presents the stream: a controller holds it
+/// with STOP_STREAMING, bound and reserved, until START_STREAMING.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnInput {
     pub(crate) stream_id: u64,
     pub(crate) destination: MacAddress,
     pub(crate) format: StreamFormat,
+    pub(crate) streaming: bool,
 }
 
 /// What happened that the program running the entity acts on.
@@ -394,6 +410,32 @@ pub(crate) fn input_counters(stats: &ListenerStats) -> [u32; 32] {
     counters
 }
 
+#[cfg(target_os = "macos")]
+/// What the video output sent, by its place in GET_COUNTERS.
+pub(crate) fn video_output_counters(frames: u64) -> [u32; 32] {
+    let mut counters = [0; 32];
+    counters[0] = 1; // stream_start
+    counters[5] = frames as u32;
+    counters[7] = frames as u32;
+    counters
+}
+
+#[cfg(target_os = "macos")]
+/// What the video input took of its stream, `lost` of its frames missing by their sequence numbers, by its place in GET_COUNTERS.
+pub(crate) fn video_input_counters(frames: u64, lost: u64) -> [u32; 32] {
+    let mut counters = [0; 32];
+    counters[0] = u32::from(frames > 0);
+    counters[3] = lost as u32;
+    counters[6] = frames as u32;
+    counters[11] = frames as u32;
+    counters
+}
+
+/// An AVB_INTERFACE's counters by their place in GET_COUNTERS (Milan 1.3, 5.4.2.25), as avb-endpointd's.
+const LINK_UP: usize = 0;
+const LINK_DOWN: usize = 1;
+const GPTP_GM_CHANGED: usize = 5;
+
 /// plaa's entity on the interface.
 pub(crate) struct Own {
     entity: Entity,
@@ -403,17 +445,34 @@ pub(crate) struct Own {
     outputs_told: [Option<OwnOutput>; 2],
     /// Each input's counters as last reported, by its index.
     input_counters: [[u32; 32]; 2],
+    interface_counters: [u32; 32],
+    /// Whether the interface's link was up, once known.
+    link: Option<bool>,
+    /// The grandmaster last followed.
+    grandmaster: Option<u64>,
+    /// Its name where no controller gave it one.
+    name: String,
+    /// A controller named something since the names were last taken.
+    renamed: bool,
 }
 
 impl Own {
     /// The entity of the interface `interface`, of address `mac`, named
-    /// `name` as controllers show it.
-    pub(crate) fn new(interface: &str, mac: MacAddress, name: &str) -> Own {
+    /// `name` as controllers show it, but for what they named themselves
+    /// before, `kept`.
+    pub(crate) fn new(interface: &str, mac: MacAddress, name: &str, kept: &Names) -> Own {
+        let named = |descriptor_type: DescriptorType, stream: OwnStream, own: &str| {
+            kept.of(descriptor_type.0, stream.index())
+                .unwrap_or(own)
+                .to_owned()
+        };
+        let output = |stream, own| named(DescriptorType::STREAM_OUTPUT, stream, own);
+        let input = |stream, own| named(DescriptorType::STREAM_INPUT, stream, own);
         let model = EndpointModel {
             entity_id: entity_id(mac),
             entity_model_id: ENTITY_MODEL,
-            entity_name: name.into(),
-            group_name: String::new(),
+            entity_name: kept.entity.clone().unwrap_or_else(|| name.into()),
+            group_name: kept.group.clone().unwrap_or_default(),
             vendor_name: "Scramble Tools".into(),
             model_name: "plaa".into(),
             firmware_version: env!("CARGO_PKG_VERSION").into(),
@@ -426,23 +485,23 @@ impl Own {
             current_sampling_rate: 48_000,
             outputs: vec![
                 StreamModel {
-                    name: VIDEO.into(),
+                    name: output(OwnStream::Video, VIDEO),
                     formats: output_formats(),
                     current_format: cvf::h264_format(),
                     channels: 0,
                     unit: 0,
                 },
-                call_stream(),
+                call_stream(output(OwnStream::Call, CALL)),
             ],
             inputs: vec![
                 StreamModel {
-                    name: VIDEO.into(),
+                    name: input(OwnStream::Video, VIDEO),
                     formats: input_formats(),
                     current_format: cvf::h264_format(),
                     channels: 0,
                     unit: 0,
                 },
-                call_stream(),
+                call_stream(input(OwnStream::Call, CALL)),
             ],
             clock_source: 0,
             clock_source_inputs: Vec::new(),
@@ -456,13 +515,72 @@ impl Own {
         entity.set_video_clusters(true, video, video_clusters(&input_formats(), true));
         let transit = u32::try_from(OwnOutput::TRANSIT.as_nanos()).unwrap_or(u32::MAX);
         entity.restore_max_transit_time(OwnStream::Video.index(), transit);
+        for given in &kept.descriptors {
+            // The streams' are the model's, above.
+            entity.restore_name(
+                DescriptorType(given.descriptor_type),
+                given.index,
+                &given.name,
+            );
+        }
+        // Its clock domain follows the internal clock alone, locked from
+        // the start.
+        let mut clock = [0; 32];
+        clock[0] = 1;
+        entity.set_counters(DescriptorType::CLOCK_DOMAIN, 0, clock);
         Own {
             entity,
             maap: Maap::new(mac, OwnStream::ALL.len() as u16),
             events: VecDeque::new(),
             outputs_told: [None; 2],
             input_counters: [[0; 32]; 2],
+            interface_counters: [0; 32],
+            link: None,
+            grandmaster: None,
+            name: name.into(),
+            renamed: false,
         }
+    }
+
+    /// The names controllers gave it, to keep, where one gave any since
+    /// they were last taken.
+    pub(crate) fn take_renamed(&mut self) -> Option<Names> {
+        if !std::mem::take(&mut self.renamed) {
+            return None;
+        }
+        let model = self.entity.model();
+        let streams = [
+            (DescriptorType::STREAM_OUTPUT, &model.outputs),
+            (DescriptorType::STREAM_INPUT, &model.inputs),
+        ];
+        let streams = streams.into_iter().flat_map(|(descriptor_type, streams)| {
+            OwnStream::ALL
+                .into_iter()
+                .zip(streams)
+                .map(move |(stream, model)| (descriptor_type, stream, model))
+        });
+        let mut descriptors: Vec<Name> = streams
+            .filter(|(_, stream, model)| model.name != stream.name())
+            .map(|(descriptor_type, stream, model)| Name {
+                descriptor_type: descriptor_type.0,
+                index: stream.index(),
+                name: model.name.clone(),
+            })
+            .collect();
+        descriptors.extend(
+            self.entity
+                .descriptor_names()
+                .map(|(descriptor_type, index, name)| Name {
+                    descriptor_type: descriptor_type.0,
+                    index,
+                    name: name.into(),
+                }),
+        );
+        Some(Names {
+            entity: Some(model.entity_name.clone()).filter(|name| *name != self.name),
+            group: Some(model.group_name.clone()).filter(|group| !group.is_empty()),
+            descriptors,
+        })
     }
 
     pub(crate) fn entity_id(&self) -> EntityId {
@@ -523,16 +641,43 @@ impl Own {
             self.entity
                 .set_counters(DescriptorType::STREAM_INPUT, index, *kept);
         }
+        if counters {
+            self.entity
+                .set_counters(DescriptorType::AVB_INTERFACE, 0, self.interface_counters);
+        }
+    }
+
+    /// Counts the interface's link coming up and going down.
+    pub(crate) fn set_link(&mut self, up: bool) {
+        let before = self.link.replace(up);
+        // Down from not known yet is no change.
+        if before != Some(up) && (up || before.is_some()) {
+            self.interface_counters[if up { LINK_UP } else { LINK_DOWN }] += 1;
+        }
     }
 
     /// The grandmaster the port's gPTP follows, as macOS's gPTP says, or
-    /// none while it follows none.
-    pub(crate) fn set_grandmaster(&mut self, now: Instant, grandmaster: Option<u64>) {
+    /// none while it follows none, and the path from it.
+    pub(crate) fn set_grandmaster(
+        &mut self,
+        now: Instant,
+        grandmaster: Option<u64>,
+        path: Vec<ClockIdentity>,
+    ) {
+        if let Some(followed) = grandmaster
+            && self
+                .grandmaster
+                .replace(followed)
+                .is_some_and(|before| before != followed)
+        {
+            self.interface_counters[GPTP_GM_CHANGED] += 1;
+        }
         self.entity.set_gptp(
             now,
             Gptp {
                 grandmaster: ClockIdentity(grandmaster.unwrap_or(0)),
                 as_capable: grandmaster.is_some(),
+                path,
                 ..Gptp::default()
             },
         );
@@ -638,10 +783,12 @@ impl Own {
             .inputs
             .get(usize::from(stream.index()))?
             .current_format;
+        let binding = self.entity.input_binding(stream.index())?;
         Some(OwnInput {
             stream_id: probed.stream_id.0,
             destination: probed.destination,
             format,
+            streaming: !binding.flags.contains(AcmpFlags::STREAMING_WAIT),
         })
     }
 
@@ -666,6 +813,16 @@ impl Own {
                         self.events.push_back(OwnEvent::Input(own, None));
                     }
                 }
+                // Where its talker isn't found yet, it settles as held.
+                EntityEvent::InputStreaming { index, .. } => {
+                    if let Some(own) = OwnStream::of(index)
+                        && let Some(stream) = self.entity.input_stream(index)
+                    {
+                        let input = self.input(own, stream);
+                        self.events.push_back(OwnEvent::Input(own, input));
+                    }
+                }
+                EntityEvent::NameChanged => self.renamed = true,
                 _ => {}
             }
         }
@@ -699,12 +856,12 @@ impl Own {
     }
 }
 
-/// A Call stream, output or input: two channels, avb-endpointd's Call
+/// A Call stream named `name`, output or input: two channels, avb-endpointd's Call
 /// streams' count, in class B.
-fn call_stream() -> StreamModel {
+fn call_stream(name: String) -> StreamModel {
     let formats = call_formats();
     StreamModel {
-        name: CALL.into(),
+        name,
         current_format: formats[0],
         formats,
         channels: CALL_CHANNELS,
@@ -772,7 +929,20 @@ impl Running {
         let socket = avb_net::Socket::open(interface, atdecc::ETHERTYPE_AVTP)?;
         socket.join_multicast(atdecc::ADP_ACMP_MULTICAST)?;
         socket.join_multicast(atdecc::maap::DESTINATION)?;
-        let mut own = Own::new(interface, socket.mac(), name);
+        let kept = crate::names::path(entity_id(socket.mac()));
+        let names = kept.as_deref().map(Names::load).unwrap_or_default();
+        let mut own = Own::new(interface, socket.mac(), name, &names);
+        // Its own socket hears gPTP, for the path from the grandmaster.
+        let gptp = avb_net::Socket::open(interface, as_path::ETHERTYPE)
+            .and_then(|gptp| gptp.join_multicast(as_path::DESTINATION).map(|()| gptp))
+            .inspect_err(|error| eprintln!("plaa: no gPTP path on {interface}: {error}"))
+            .ok();
+        let around = Around {
+            interface: interface.to_owned(),
+            socket,
+            gptp,
+            names: kept,
+        };
         own.set_call(Some(CallSettings {
             name: call_name.into(),
             // It runs in plaa, so a ring shows at once.
@@ -786,7 +956,7 @@ impl Running {
             let (stop, stated) = (stop.clone(), stated.clone());
             std::thread::Builder::new()
                 .name("plaa-entity".into())
-                .spawn(move || run(&socket, own, &sender, &stop, &stated))?
+                .spawn(move || run(&around, own, &sender, &stop, &stated))?
         };
         Ok(Running {
             entity_id,
@@ -829,16 +999,22 @@ impl Drop for Running {
     }
 }
 
+/// What the entity's thread works with: its interface, its sockets, and
+/// where the names controllers give it are kept.
+#[cfg(target_os = "macos")]
+struct Around {
+    interface: String,
+    socket: avb_net::Socket,
+    gptp: Option<avb_net::Socket>,
+    names: Option<PathBuf>,
+}
+
 /// The entity's loop: frames in, timers, frames out, and its events to
 /// the runtime, until told to stop; then it departs.
 #[cfg(target_os = "macos")]
-fn run(
-    socket: &avb_net::Socket,
-    mut own: Own,
-    sender: &Sender<Input>,
-    stop: &AtomicBool,
-    stated: &Stated,
-) {
+fn run(around: &Around, mut own: Own, sender: &Sender<Input>, stop: &AtomicBool, stated: &Stated) {
+    let socket = &around.socket;
+    let mut path = AsPath::new(socket.mac());
     // The program's gPTP clock is asked for here, as the entity starts,
     // before any stream needs it.
     let clock = TimeSync::shared();
@@ -869,6 +1045,11 @@ fn run(
         if let Ok(Some(received)) = socket.receive(&mut buffer, Some(wait)) {
             own.handle_frame(now(), received.source, &buffer[..received.length]);
         }
+        while let Some(gptp) = &around.gptp
+            && let Ok(Some(received)) = gptp.receive(&mut buffer, Some(Duration::ZERO))
+        {
+            path.handle(received.source, &buffer[..received.length]);
+        }
         let every_second =
             grandmaster_at.is_none_or(|at| at.elapsed() >= Running::GRANDMASTER_EVERY);
         if every_second {
@@ -876,7 +1057,13 @@ fn run(
             let grandmaster = clock
                 .filter(|clock| clock.locked())
                 .and_then(TimeSync::grandmaster);
-            own.set_grandmaster(now(), grandmaster);
+            own.set_grandmaster(now(), grandmaster, path.traced(grandmaster));
+            if let Some(interface) = avb_net::interfaces()
+                .into_iter()
+                .find(|interface| interface.name == around.interface)
+            {
+                own.set_link(interface.up);
+            }
         }
         let reported = stated.reported.lock().map(|reported| *reported);
         if let Ok(reported) = reported {
@@ -884,6 +1071,11 @@ fn run(
         }
         own.handle_timeout(now());
         send(&mut own);
+        if let Some(names) = own.take_renamed()
+            && let Some(path) = &around.names
+        {
+            names.save(path);
+        }
         while let Some(event) = own.poll_event() {
             if sender.send(Input::Own(event)).is_err() {
                 return;
@@ -956,7 +1148,7 @@ mod tests {
 
     #[test]
     fn the_call_streams_are_avb_endpointds_stereo_in_class_b_only() {
-        let own = Own::new("en0", MAC, "Mac mini");
+        let own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let model = own.entity.model();
         for stream in [&model.outputs[1], &model.inputs[1]] {
             assert_eq!(stream.name, "Call", "as avb-endpointd names them");
@@ -1044,7 +1236,7 @@ mod tests {
 
     #[test]
     fn the_video_output_states_its_offset_and_never_0() {
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let latencies = |own: &Own| -> Vec<u32> {
             own.entity
                 .video_clusters(false, OwnStream::Video.index())
@@ -1093,7 +1285,7 @@ mod tests {
     /// The Call streams' counters reach controllers once a second, at avb-endpointd's places; a Call input that stops while locked counts as unlocked.
     #[test]
     fn it_reports_the_call_streams_counters_once_a_second() {
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let call = OwnStream::Call.index();
         let sent = TalkerStats {
             frames_sent: 8000,
@@ -1161,7 +1353,7 @@ mod tests {
     #[test]
     fn it_reports_its_reservations() {
         use atdecc::aem::StreamInfoFlags;
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let call = OwnStream::Call.index();
         let connected = |own: &mut Own| {
             stream_info(own, DescriptorType::STREAM_OUTPUT, call)
@@ -1190,7 +1382,7 @@ mod tests {
 
     #[test]
     fn it_advertises_and_its_outputs_are_addressed_once_maap_claims() {
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let start = Instant::from_nanos(0);
         own.start(start);
         assert_eq!(
@@ -1285,7 +1477,7 @@ mod tests {
 
     #[test]
     fn a_ring_is_answered_and_told_once_with_the_callers_name() {
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         own.set_call(Some(CallSettings {
             name: "Mac mini".into(),
             app_open: true,
@@ -1334,11 +1526,11 @@ mod tests {
     #[test]
     fn its_advertisement_names_the_grandmaster_and_it_says_it_goes() {
         const GRANDMASTER: u64 = 0x8c1f_64ff_fe36_c110;
-        let mut own = Own::new("en0", MAC, "Mac mini");
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
         let start = Instant::from_nanos(0);
         own.start(start);
         let (now, _) = run(&mut own, start, 1);
-        own.set_grandmaster(now, Some(GRANDMASTER));
+        own.set_grandmaster(now, Some(GRANDMASTER), Vec::new());
         let (_, sent) = run(&mut own, now, 1);
         let named = sent.iter().any(|(_, bytes)| {
             bytes.first() == Some(&subtype::ADP)
@@ -1351,5 +1543,168 @@ mod tests {
         let departing = std::iter::from_fn(|| own.poll_transmit())
             .any(|(_, bytes)| bytes.first() == Some(&subtype::ADP));
         assert!(departing, "it says it departs");
+    }
+
+    /// The status and payload `own` answers a controller's command with.
+    fn asked(
+        own: &mut Own,
+        command: atdecc::aecp::AemCommandType,
+        payload: &[u8],
+    ) -> (atdecc::aecp::AemStatus, Vec<u8>) {
+        let addressing = atdecc::aem::Addressing {
+            target: own.entity_id(),
+            controller: EntityId(0x1234),
+            sequence_id: 9,
+        };
+        let mut out = [0; 256];
+        let length = atdecc::aem::encode_command(addressing, command, payload, &mut out)
+            .expect("the command encodes");
+        own.handle_frame(Instant::from_nanos(0), CALLER, &out[..length]);
+        std::iter::from_fn(|| own.poll_transmit())
+            .find_map(|(_, bytes)| {
+                let pdu = atdecc::aecp::AemPdu::decode(&bytes).ok()?;
+                (pdu.command_type == command && !pdu.unsolicited)
+                    .then(|| (pdu.status(), pdu.payload.to_vec()))
+            })
+            .expect("it answers")
+    }
+
+    /// Names controllers give it come back with the next start, whatever the Mac is called then, and one set back to its own is kept no more (AVB Core §5.1).
+    #[test]
+    fn names_controllers_gave_come_back() {
+        use atdecc::aecp::{AemCommandType, AemStatus};
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
+        assert_eq!(own.take_renamed(), None);
+        let rename =
+            |own: &mut Own, descriptor: DescriptorType, index: u16, at: u16, name: &str| {
+                let mut payload = Vec::from(descriptor.0.to_be_bytes());
+                for number in [index, at, 0] {
+                    payload.extend_from_slice(&number.to_be_bytes());
+                }
+                payload.extend_from_slice(name.as_bytes());
+                payload.resize(72, 0);
+                let (status, _) = asked(own, AemCommandType::SET_NAME, &payload);
+                assert_eq!(status, AemStatus::SUCCESS);
+            };
+        rename(&mut own, DescriptorType::ENTITY, 0, 0, "Studio");
+        rename(&mut own, DescriptorType::ENTITY, 0, 1, "Upstairs");
+        rename(&mut own, DescriptorType::STREAM_INPUT, 1, 0, "Far side");
+        rename(&mut own, DescriptorType::CLOCK_DOMAIN, 0, 0, "House clock");
+        let kept = own.take_renamed().expect("names to keep");
+        assert_eq!(own.take_renamed(), None, "taken once");
+
+        let mut own = Own::new("en0", MAC, "Another Mac", &kept);
+        let model = own.entity.model();
+        assert_eq!(
+            (model.entity_name.as_str(), model.group_name.as_str()),
+            ("Studio", "Upstairs")
+        );
+        assert_eq!(model.inputs[1].name, "Far side");
+        assert_eq!(model.outputs[1].name, "Call", "not the output's");
+        assert_eq!(
+            own.entity.descriptor_names().collect::<Vec<_>>(),
+            [(DescriptorType::CLOCK_DOMAIN, 0, "House clock")]
+        );
+        rename(&mut own, DescriptorType::ENTITY, 0, 0, "Another Mac");
+        rename(&mut own, DescriptorType::STREAM_INPUT, 1, 0, "Call");
+        let kept = own.take_renamed().expect("names to keep");
+        assert_eq!((kept.entity, kept.descriptors.len()), (None, 1));
+        assert_eq!(kept.group.as_deref(), Some("Upstairs"));
+    }
+
+    /// STOP_STREAMING has a bound input's stream presented no more, still bound, and START_STREAMING presented again (AVB Core §5.4).
+    #[test]
+    fn a_stopped_input_is_told_as_held_until_started() {
+        use atdecc::aecp::{AemCommandType, AemStatus};
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
+        let call = OwnStream::Call.index();
+        let binding = atdecc::entity::InputBinding {
+            talker: EntityId(5),
+            talker_unique_id: 1,
+            controller: EntityId(0x1234),
+            flags: AcmpFlags::empty(),
+        };
+        own.entity
+            .restore_binding(Instant::from_nanos(0), call, binding);
+        let mut of_input = Vec::from(DescriptorType::STREAM_INPUT.0.to_be_bytes());
+        of_input.extend_from_slice(&call.to_be_bytes());
+        // Its talker not found yet, there is no stream to hold.
+        let ask = |own: &mut Own, command| {
+            assert_eq!(asked(own, command, &of_input).0, AemStatus::SUCCESS);
+            let mut told = Vec::new();
+            while let Some(event) = own.poll_event() {
+                if let OwnEvent::Input(stream, input) = event {
+                    told.push((stream, input.map(|input| input.streaming)));
+                }
+            }
+            told
+        };
+        assert_eq!(ask(&mut own, AemCommandType::STOP_STREAMING), []);
+        // Its probes go unanswered until its talker's stream is declared.
+        own.entity.restore_bound_stream(call, StreamId(7));
+        while own.entity.awaited_stream(call).is_none() {
+            let due = own.poll_timeout().expect("it probes on");
+            own.handle_timeout(due);
+        }
+        assert!(own.entity.settle_input(
+            call,
+            ProbedStream {
+                stream_id: StreamId(7),
+                destination: MacAddress([0x91, 0xe0, 0xf0, 0, 0, 9]),
+                vlan_id: 2,
+            }
+        ));
+        own.take_events();
+        let settled = std::iter::from_fn(|| own.poll_event())
+            .find_map(|event| match event {
+                OwnEvent::Input(OwnStream::Call, input) => input,
+                _ => None,
+            })
+            .expect("its talker is told");
+        assert!(!settled.streaming, "held from before its talker was found");
+        assert_eq!(
+            ask(&mut own, AemCommandType::START_STREAMING),
+            [(OwnStream::Call, Some(true))]
+        );
+        assert_eq!(
+            ask(&mut own, AemCommandType::STOP_STREAMING),
+            [(OwnStream::Call, Some(false))]
+        );
+        assert_eq!(
+            ask(&mut own, AemCommandType::STOP_STREAMING),
+            [],
+            "as it was"
+        );
+    }
+
+    /// Controllers read the path from the grandmaster, and the interface's and the clock domain's counters (AVB Core §5.4).
+    #[test]
+    fn it_reports_its_path_link_and_clock() {
+        use atdecc::aecp::AemCommandType;
+        let mut own = Own::new("en0", MAC, "Mac mini", &Names::default());
+        let now = Instant::from_nanos(0);
+        assert_eq!(
+            counters(&mut own, DescriptorType::CLOCK_DOMAIN, 0)[..2],
+            [1, 0]
+        );
+        own.set_link(false);
+        own.set_link(true);
+        own.set_link(true);
+        own.set_grandmaster(now, Some(1), vec![ClockIdentity(1), ClockIdentity(3)]);
+        own.set_link(false);
+        own.set_grandmaster(now, None, Vec::new());
+        own.set_link(true);
+        own.set_grandmaster(now, Some(1), Vec::new());
+        own.set_grandmaster(now, Some(2), vec![ClockIdentity(2), ClockIdentity(3)]);
+        own.report(&Reported::default(), true);
+        let read = counters(&mut own, DescriptorType::AVB_INTERFACE, 0);
+        assert_eq!((read[LINK_UP], read[LINK_DOWN]), (2, 1));
+        assert_eq!(read[GPTP_GM_CHANGED], 1, "lost and found again is none");
+        let (_, path) = asked(&mut own, AemCommandType::GET_AS_PATH, &[0; 4]);
+        let mut expected = vec![0, 0, 0, 2];
+        for identity in [2u64, 3] {
+            expected.extend_from_slice(&identity.to_be_bytes());
+        }
+        assert_eq!(path, expected);
     }
 }
