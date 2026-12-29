@@ -1,17 +1,9 @@
 #!/bin/bash
-# Checks that commits, branch names and pull request text carry no tool
-# credits: who made a change is its author, and nothing else.
-#
-#   commit-text.sh <git revision range>...
-#
-# BRANCH, PR_TITLE and PR_BODY are checked too, when set.
 set -euo pipefail
 
-# Lines that credit a tool, or link to the session it ran in.
-credit='^[^[:alnum:]]*generated (with|by|using) \[|^[[:space:]]*[a-z]+-session:|\.ai/(code|chat|share)|<!--.*attribution|requested by .*project thread'
-# Tools sign with a noreply@ address; people here use GitHub's.
-tool='(^|[< ])noreply@'
-github='(^|[< ])noreply@github\.com'
+credit_line='^[^[:alnum:]]*generated (with|by|using) \[|^[[:space:]]*[a-z]+-session:|\.ai/(code|chat|share)|<!--.*attribution|requested by .*project thread'
+tool_address='(^|[< ])noreply@'
+github_address='(^|[< ])noreply@github\.com'
 
 fail=0
 bad() {
@@ -19,17 +11,16 @@ bad() {
   fail=1
 }
 
-# Prints the offending lines of stdin.
 credits() {
   local text
   text=$(tr -d '\r')
-  grep -iE "$credit" <<<"$text" || true
-  grep -iE '^[[:space:]]*co-authored-by:' <<<"$text" | grep -iE "$tool" | grep -viE "$github" || true
+  grep -iE "$credit_line" <<<"$text" || true
+  grep -iE '^[[:space:]]*co-authored-by:' <<<"$text" | grep -iE "$tool_address" | grep -viE "$github_address" || true
 }
 
 for commit in $(git rev-list "$@"); do
   short=${commit:0:10}
-  if git show -s --format='%ae%n%ce' "$commit" | grep -iE "$tool" | grep -qviE "$github"; then
+  if git show -s --format='%ae%n%ce' "$commit" | grep -iE "$tool_address" | grep -qviE "$github_address"; then
     bad "commit $short: the author or committer is a tool"
   fi
   if [ -n "$(git show -s --format=%B "$commit" | credits)" ]; then

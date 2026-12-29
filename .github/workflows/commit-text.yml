@@ -1,6 +1,5 @@
 name: Commit text
 
-# Commits, branch names and pull request text carry no tool credits.
 on:
   push:
     branches: ["**"]
@@ -27,7 +26,6 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          # A fork's branch name is its owner's business.
           BRANCH: ${{ github.event_name == 'push' && github.ref_name || github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || '' }}
         run: |
           if [ "$EVENT" = pull_request ]; then
@@ -37,7 +35,6 @@ jobs:
           elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$BEFORE..$AFTER"
           else
-            # A new or rewritten default branch: check its last commit.
             range="$AFTER^!"
           fi
           .github/commit-text.sh "$range"
