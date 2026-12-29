@@ -8,6 +8,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 repository.workspace = true
 
+[features]
+default = ["timesync"]
+# macOS's gPTP time, from a private framework the Mac App Store refuses.
+timesync = []
+
 [lints]
 workspace = true
 
