@@ -1,9 +1,5 @@
 name: Omarchy
 
-# Offers a published avb-endpointd release to Omarchy, whose updater takes
-# the versions tagged omarchy-v*. The first job prepares and checks the
-# recipe by itself; the tag waits for a person's approval, in the omarchy
-# environment. packaging/omarchy/README.md has the whole of it.
 on:
   release:
     types: [published]
@@ -44,8 +40,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version || github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
-      # GitHub makes an environment a workflow names, without protection,
-      # if there is none, and the tag would then wait for nobody.
+      # GitHub creates a missing environment without protection.
       - name: Check that the tag needs approval
         run: |
           reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/omarchy" \
@@ -98,7 +93,6 @@ jobs:
             exit 1
             ;;
           missing)
-            # Only a run by hand, for the first submission, goes on.
             [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || offer=false
             echo "::notice::Omarchy has no avb-endpointd package yet: packaging/omarchy/README.md"
             ;;
@@ -106,8 +100,6 @@ jobs:
           echo "offer=$offer" >>"$GITHUB_OUTPUT"
 
   offer:
-    # Omarchy's updater publishes whatever has this tag, so this is the
-    # final step, and runs only once a reviewer approves it.
     needs: prepare
     if: needs.prepare.outputs.offer == 'true'
     runs-on: ubuntu-24.04
