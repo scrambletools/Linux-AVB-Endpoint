@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sum=${1:?usage: recipe.sh SHA256 OUT}
-out=${2:?usage: recipe.sh SHA256 OUT}/pkgbuilds/avb-endpointd
+usage="usage: recipe.sh SOURCE SHA256 OUT"
+source=${1:?$usage}
+sum=${2:?$usage}
+out=${3:?$usage}/pkgbuilds/avb-endpointd
 here=$(cd "$(dirname "$0")" && pwd)
-arch=$here/../arch/avb-endpointd
+arch=$source/packaging/arch/avb-endpointd
 
 if ! [[ $sum =~ ^[0-9a-f]{64}$ ]]; then
     echo "recipe.sh: not a SHA-256 checksum: $sum" >&2
