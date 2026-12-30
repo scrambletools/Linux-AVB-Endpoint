@@ -1,0 +1,123 @@
+name: AUR
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A published avb-endpointd version, such as 0.8.0
+        required: true
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'avb-endpointd-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      ready: ${{ steps.ready.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Recipe from the release
+        id: release
+        run: |
+          version=${RELEASE#avb-endpointd-v}
+          if ! [[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Not a version to submit: $version" >&2
+            exit 1
+          fi
+          state=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/avb-endpointd-v$version" \
+            --jq '"\(.draft) \(.prerelease)"')
+          if [ "$state" != "false false" ]; then
+            echo "avb-endpointd $version is not a published release" >&2
+            exit 1
+          fi
+          gh release download "avb-endpointd-v$version" --repo "$GITHUB_REPOSITORY" \
+            --pattern PKGBUILD --pattern avb-endpointd.install --dir recipe
+          grep -qx "pkgver=$version" recipe/PKGBUILD
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+        env:
+          RELEASE: ${{ inputs.version || github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Check the source and write .SRCINFO
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work archlinux:latest packaging/aur/srcinfo.sh /work/recipe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-recipe
+          path: recipe
+          include-hidden-files: true
+      - name: Compare it with the AUR's
+        id: ready
+        run: |
+          ready=true
+          hold() {
+            echo "::warning::$1: packaging/aur/README.md"
+            ready=false
+          }
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/aur" \
+            --jq '[.protection_rules[] | select(.type == "required_reviewers") | .reviewers[]] | length') || reviewers=0
+          [[ $reviewers =~ ^[1-9][0-9]*$ ]] || hold "The aur environment has no required reviewers"
+          found=$(curl -sSf --retry 3 'https://aur.archlinux.org/rpc/v5/info?arg%5B%5D=gptpd' | jq .resultcount)
+          [ "$found" = 1 ] || hold "The AUR has no gptpd, which avb-endpointd needs"
+          git clone --quiet https://aur.archlinux.org/avb-endpointd.git "$RUNNER_TEMP/aur"
+          cp recipe/PKGBUILD recipe/avb-endpointd.install recipe/.SRCINFO "$RUNNER_TEMP/aur/"
+          git -C "$RUNNER_TEMP/aur" add -A
+          if git -C "$RUNNER_TEMP/aur" diff --cached --quiet; then
+            hold "The AUR has this recipe already"
+          fi
+          {
+            echo '### Changes for the AUR'
+            echo '```diff'
+            git -C "$RUNNER_TEMP/aur" diff --cached
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "ready=$ready" >>"$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    environment: aur
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: aur-recipe
+          path: recipe
+      - name: Push to the AUR
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::error::The aur environment has no AUR_SSH_KEY secret: packaging/aur/README.md"
+            exit 1
+          fi
+          (umask 077 && printf '%s\n' "$AUR_SSH_KEY" >"$RUNNER_TEMP/key")
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/packaging/aur/known_hosts"
+          git clone --quiet ssh://aur@aur.archlinux.org/avb-endpointd.git "$RUNNER_TEMP/aur"
+          cp recipe/PKGBUILD recipe/avb-endpointd.install recipe/.SRCINFO "$RUNNER_TEMP/aur/"
+          cd "$RUNNER_TEMP/aur"
+          git add -A
+          git -c user.name='Scramble Tools' \
+            -c user.email='162384439+scrambletoolsdev@users.noreply.github.com' \
+            commit --quiet -m "avb-endpointd $VERSION"
+          git push origin HEAD:master
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/key"
