@@ -133,7 +133,7 @@ jobs:
           BINARIES: ${{ steps.build.outputs.binaries }}
       - name: Stage
         run: scripts/dist-install.sh ${{ steps.build.outputs.binaries }} stage /usr
-      - name: Debian and RPM packages
+      - name: Packages
         run: |
           curl -sSLf -o nfpm.deb \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_$(dpkg --print-architecture).deb"
@@ -142,6 +142,9 @@ jobs:
           export VERSION=${{ steps.version.outputs.version }}
           ARCH=${{ matrix.deb }} nfpm package -f packaging/nfpm.yaml -p deb -t dist/
           ARCH=${{ matrix.arch }} nfpm package -f packaging/nfpm.yaml -p rpm -t dist/
+          if [ "${{ matrix.arch }}" = riscv64 ]; then
+            ARCH=riscv64 nfpm package -f packaging/nfpm.yaml -p archlinux -t dist/
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
@@ -209,21 +212,58 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
 
-  arch-install:
+  arch:
     # The PKGBUILD, built from this tree in a fresh Arch container as
     # someone building it would, and its package tested like the others.
-    runs-on: ubuntu-24.04
+    name: arch (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - name: Arch
+        id: arch
+        run: |
+          image=$(packaging/tests/arch-image.sh ${{ matrix.arch }})
+          echo "image=$image" >>"$GITHUB_OUTPUT"
       - name: Build the package
         run: |
           pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/avb-endpointd/PKGBUILD)
           git archive --prefix="Linux-AVB-Endpoint-avb-endpointd-v$pkgver/" \
             -o "Linux-AVB-Endpoint-$pkgver.tar.gz" HEAD
-          docker run --rm -v "$PWD:/work" -w /work archlinux:latest \
+          docker run --rm -v "$PWD:/work" -w /work ${{ steps.arch.outputs.image }} \
             packaging/tests/build-arch.sh "Linux-AVB-Endpoint-$pkgver.tar.gz" dist-arch
       - name: Install, run and remove
-        run: packaging/tests/run.sh archlinux:latest dist-arch/avb-endpointd-[0-9]*.pkg.tar.zst
+        run: packaging/tests/run.sh ${{ steps.arch.outputs.image }} dist-arch/avb-endpointd-[0-9]*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-${{ matrix.arch }}
+          path: dist-arch/avb-endpointd-[0-9]*.pkg.tar.zst
+          if-no-files-found: error
+
+  arch-riscv64:
+    # The cross-built package, tested in Arch's RISC-V port under QEMU.
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-riscv64
+          path: packages
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: riscv64
+      - name: Install, run and remove
+        run: |
+          image=$(packaging/tests/arch-image.sh riscv64)
+          packaging/tests/run.sh "$image" packages/*.pkg.tar.zst
 
   pkgbuild:
     # The release's PKGBUILD builds from GitHub's source archive of the
@@ -248,7 +288,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [linux, linux-install, arch-install, pkgbuild]
+    needs: [linux, linux-install, arch, arch-riscv64, pkgbuild]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -260,7 +300,7 @@ jobs:
       - name: Collect files and notes
         run: |
           mkdir -p upload
-          cp artifacts/linux-*/* artifacts/pkgbuild/* upload/
+          cp artifacts/linux-*/* artifacts/arch-*/* artifacts/pkgbuild/* upload/
           (cd upload && sha256sum * >SHA256SUMS)
           version=${GITHUB_REF_NAME#avb-endpointd-v}
           # This version's section of the changelog, without its heading.

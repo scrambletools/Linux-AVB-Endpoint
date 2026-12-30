@@ -28,6 +28,6 @@ build=$(mktemp -d)
 cp "$recipe/PKGBUILD" "$recipe/avb-endpointd.install" "$source_archive" "$build/"
 chown -R builder "$build"
 mkdir -p "$out"
-(cd "$build" && runuser -u builder -- makepkg --noconfirm --nodeps)
+(cd "$build" && PKGEXT=.pkg.tar.zst runuser -u builder -- makepkg --noconfirm --nodeps)
 cp "$build"/avb-endpointd-[0-9]*.pkg.tar.* "$out/"
 ls -l "$out"

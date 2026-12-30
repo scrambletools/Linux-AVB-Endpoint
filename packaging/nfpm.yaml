@@ -1,9 +1,10 @@
-# Debian and RPM packages, made with nfpm (https://nfpm.goreleaser.com)
+# Debian and RPM packages, and Arch's for RISC-V, made with nfpm (https://nfpm.goreleaser.com)
 # from a tree staged by scripts/dist-install.sh:
 #
 #   scripts/dist-install.sh target/release stage /usr
 #   VERSION=0.8.0 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb
 #   VERSION=0.8.0 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p rpm
+#   VERSION=0.8.0 ARCH=riscv64 nfpm package -f packaging/nfpm.yaml -p archlinux
 name: avb-endpointd
 arch: ${ARCH}
 platform: linux
@@ -62,6 +63,23 @@ overrides:
       - iproute
     recommends:
       - polkit
+  archlinux:
+    depends:
+      - alsa-lib
+      - ethtool
+      - gcc-libs
+      - glibc>=2.39
+      - gptpd
+      - iproute2
+      - libcap
+      - libpipewire
+      - pipewire
+      - rtkit
+
+archlinux:
+  packager: Scramble Tools <https://github.com/scrambletools>
+  scripts:
+    postupgrade: ./packaging/linux/postinstall.sh
 
 rpm:
   group: System Environment/Daemons
