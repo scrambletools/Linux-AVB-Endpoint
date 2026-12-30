@@ -1,0 +1,9 @@
+{
+  "source": "local",
+  "upstream": {
+    "watch": {
+      "git_tags": "https://github.com/scrambletools/Linux-AVB-Endpoint.git",
+      "pattern": "omarchy-v(?P<version>[0-9]+(?:\\.[0-9]+)*)"
+    }
+  }
+}
