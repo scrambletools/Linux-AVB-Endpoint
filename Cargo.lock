@@ -51,8 +51,8 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "atdecc"
-version = "0.6.0"
-source = "git+https://github.com/scrambletools/avb?rev=34f9e04c6a25291e224b1812271e89597abd0603#34f9e04c6a25291e224b1812271e89597abd0603"
+version = "0.6.3"
+source = "git+https://github.com/scrambletools/avb?rev=d4d0b33f1487eefb0a251b70078f1084f81b8891#d4d0b33f1487eefb0a251b70078f1084f81b8891"
 dependencies = [
  "avb-mrp",
  "avb-net",
@@ -85,11 +85,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "avb-helper"
+version = "0.1.0"
+source = "git+https://github.com/scrambletools/avb?rev=d4d0b33f1487eefb0a251b70078f1084f81b8891#d4d0b33f1487eefb0a251b70078f1084f81b8891"
+dependencies = [
+ "avb-net",
+ "block2",
+ "libc",
+]
+
+[[package]]
 name = "avb-media"
 version = "0.7.1"
 dependencies = [
  "atdecc",
  "avb-endpointd",
+ "avb-helper",
  "avb-mrp",
  "avb-net",
  "avb-stream",
@@ -104,15 +115,15 @@ dependencies = [
 [[package]]
 name = "avb-mrp"
 version = "0.2.0"
-source = "git+https://github.com/scrambletools/avb?rev=34f9e04c6a25291e224b1812271e89597abd0603#34f9e04c6a25291e224b1812271e89597abd0603"
+source = "git+https://github.com/scrambletools/avb?rev=d4d0b33f1487eefb0a251b70078f1084f81b8891#d4d0b33f1487eefb0a251b70078f1084f81b8891"
 dependencies = [
  "avb-net",
 ]
 
 [[package]]
 name = "avb-net"
-version = "0.1.7"
-source = "git+https://github.com/scrambletools/avb?rev=34f9e04c6a25291e224b1812271e89597abd0603#34f9e04c6a25291e224b1812271e89597abd0603"
+version = "0.1.8"
+source = "git+https://github.com/scrambletools/avb?rev=d4d0b33f1487eefb0a251b70078f1084f81b8891#d4d0b33f1487eefb0a251b70078f1084f81b8891"
 dependencies = [
  "libc",
  "raw-ether",
@@ -140,7 +151,7 @@ version = "0.1.0"
 [[package]]
 name = "avb-stream"
 version = "0.8.0"
-source = "git+https://github.com/scrambletools/avb?rev=34f9e04c6a25291e224b1812271e89597abd0603#34f9e04c6a25291e224b1812271e89597abd0603"
+source = "git+https://github.com/scrambletools/avb?rev=d4d0b33f1487eefb0a251b70078f1084f81b8891#d4d0b33f1487eefb0a251b70078f1084f81b8891"
 dependencies = [
  "atdecc",
  "avb-mrp",
@@ -1014,9 +1025,8 @@ dependencies = [
 
 [[package]]
 name = "raw-ether"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d66ef1a3463d64480a3365492192b67212ac859bb16dde19e727eeb0b1c64be"
+version = "0.2.4"
+source = "git+https://github.com/scrambletools/gptp?rev=268b8589ef445dcf7a87cf178a049a92363d7772#268b8589ef445dcf7a87cf178a049a92363d7772"
 dependencies = [
  "libc",
  "windows-sys",

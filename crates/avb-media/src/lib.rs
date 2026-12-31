@@ -26,6 +26,8 @@ mod daemon;
 pub mod extension;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod feed;
+#[cfg(all(target_os = "macos", feature = "helper"))]
+pub mod helper;
 #[cfg(target_os = "macos")]
 mod host;
 mod latency;
@@ -40,7 +42,14 @@ mod own;
 mod runtime;
 mod sound;
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(feature = "timesync"), path = "no_timesync.rs")]
+#[cfg_attr(
+    all(feature = "helper", not(feature = "timesync")),
+    path = "helper_timesync.rs"
+)]
+#[cfg_attr(
+    not(any(feature = "helper", feature = "timesync")),
+    path = "no_timesync.rs"
+)]
 pub mod timesync;
 pub mod video;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

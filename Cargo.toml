@@ -15,8 +15,9 @@ readme = "README.md"
 # README.md).
 atdecc = { version = "0.6.0", default-features = false }
 avb-mrp = { version = "0.2.0", default-features = false }
-avb-net = { version = "0.1.7", default-features = false }
+avb-net = { version = "0.1.8", default-features = false }
 avb-stream = "0.8.0"
+avb-helper = { git = "https://github.com/scrambletools/avb", rev = "d4d0b33f1487eefb0a251b70078f1084f81b8891", default-features = false }
 avb-pipewire = { path = "crates/avb-pipewire", version = "0.6.0" }
 avb-endpointd = { path = "crates/avb-endpointd", version = "0.8.0" }
 # In its own repository, scrambletools/gptp.
@@ -32,7 +33,8 @@ all = { level = "warn", priority = -1 }
 # crates.io: until they are released, the avb crates come from that
 # commit, all four, so there is one of each. The release takes this out.
 [patch.crates-io]
-atdecc = { git = "https://github.com/scrambletools/avb", rev = "34f9e04c6a25291e224b1812271e89597abd0603" }
-avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "34f9e04c6a25291e224b1812271e89597abd0603" }
-avb-net = { git = "https://github.com/scrambletools/avb", rev = "34f9e04c6a25291e224b1812271e89597abd0603" }
-avb-stream = { git = "https://github.com/scrambletools/avb", rev = "34f9e04c6a25291e224b1812271e89597abd0603" }
+atdecc = { git = "https://github.com/scrambletools/avb", rev = "d4d0b33f1487eefb0a251b70078f1084f81b8891" }
+avb-mrp = { git = "https://github.com/scrambletools/avb", rev = "d4d0b33f1487eefb0a251b70078f1084f81b8891" }
+avb-net = { git = "https://github.com/scrambletools/avb", rev = "d4d0b33f1487eefb0a251b70078f1084f81b8891" }
+avb-stream = { git = "https://github.com/scrambletools/avb", rev = "d4d0b33f1487eefb0a251b70078f1084f81b8891" }
+raw-ether = { git = "https://github.com/scrambletools/gptp", rev = "268b8589ef445dcf7a87cf178a049a92363d7772" }
